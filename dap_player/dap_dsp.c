@@ -240,7 +240,7 @@ void qa_feed_frames(QualityAnalyzer *qa, const int16_t *stereo_s16, int frames, 
         int16_t r = stereo_s16[i * 2 + 1];
         if (abs(l) > 60 || abs(r) > 60) non_silent++;
 
-        if (qa->fft_pos < QA_FFT_N) {
+        if (qa->fft_pos >= 0) {
             qa->fft_buf[qa->fft_pos++] = ((float)l + (float)r) / 65536.0f;
             if (qa->fft_pos == QA_FFT_N) {
                 qa_run_fft(qa);
