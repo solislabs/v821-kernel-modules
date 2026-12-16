@@ -25,14 +25,13 @@
 #include "minimp3_ex.h"
 
 #include <tinyalsa/pcm.h>
+#include "dap_library.h"
 
 #define PORT 8888
 #define DAC_RATE 48000
 #define DAC_CHANNELS 2
 #define BUFFER_FRAMES 1024
 #define FIFO_MAX_FRAMES 8192
-#define MAX_TRACKS 1024
-#define MAX_PATH 512
 
 typedef enum {
     STATE_STOPPED,
@@ -49,13 +48,6 @@ typedef enum {
 } TapeAction;
 
 typedef struct {
-    char path[MAX_PATH];
-    char filename[128];
-} Track;
-
-typedef struct {
-    Track tracks[MAX_TRACKS];
-    int count;
     int current_index;
     PlaybackState state;
     int volume; // 0 - 100
@@ -74,78 +66,9 @@ typedef struct {
 } PlayerContext;
 
 static PlayerContext ctx;
+static char g_music_root[MAX_PATH] = "/mnt/exUDISK/Music";
 
-void playlist_clear() {
-    pthread_mutex_lock(&ctx.lock);
-    ctx.count = 0;
-    ctx.current_index = -1;
-    pthread_mutex_unlock(&ctx.lock);
-}
-
-void playlist_add(const char *path) {
-    pthread_mutex_lock(&ctx.lock);
-    if (ctx.count < MAX_TRACKS) {
-        strncpy(ctx.tracks[ctx.count].path, path, MAX_PATH - 1);
-        const char *slash = strrchr(path, '/');
-        strncpy(ctx.tracks[ctx.count].filename, slash ? slash + 1 : path, 127);
-        ctx.count++;
-    }
-    pthread_mutex_unlock(&ctx.lock);
-}
-
-static int get_leading_num(const char *s) {
-    while (*s && (*s < '0' || *s > '9')) s++;
-    if (*s >= '0' && *s <= '9') return atoi(s);
-    return -1;
-}
-
-static int track_cmp(const void *a, const void *b) {
-    const Track *ta = (const Track *)a;
-    const Track *tb = (const Track *)b;
-    int na = get_leading_num(ta->filename);
-    int nb = get_leading_num(tb->filename);
-    if (na >= 0 && nb >= 0 && na != nb) {
-        return na - nb;
-    }
-    return strcasecmp(ta->filename, tb->filename);
-}
-
-void playlist_sort() {
-    pthread_mutex_lock(&ctx.lock);
-    if (ctx.count > 1) {
-        qsort(ctx.tracks, ctx.count, sizeof(Track), track_cmp);
-    }
-    pthread_mutex_unlock(&ctx.lock);
-}
-
-void scan_directory(const char *dir_path) {
-    DIR *d = opendir(dir_path);
-    if (!d) return;
-    struct dirent *dir;
-    while ((dir = readdir(d)) != NULL) {
-        if (dir->d_name[0] == '.') continue;
-        if (strcasecmp(dir->d_name, "System Volume Information") == 0) continue;
-        if (strcasecmp(dir->d_name, "modules") == 0) continue;
-
-        char full_path[MAX_PATH];
-        snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, dir->d_name);
-
-        const char *ext = strrchr(dir->d_name, '.');
-        if (ext) {
-            if (strcasecmp(ext, ".flac") == 0 || strcasecmp(ext, ".wav") == 0 || strcasecmp(ext, ".mp3") == 0) {
-                playlist_add(full_path);
-                continue;
-            }
-        }
-
-        DIR *subdir = opendir(full_path);
-        if (subdir) {
-            closedir(subdir);
-            scan_directory(full_path);
-        }
-    }
-    closedir(d);
-}
+/* Legacy scan helpers moved to dap_library.c */
 
 void init_hardware_and_storage() {
     system("mount -o remount,rw,exec /mnt/UDISK 2>/dev/null");
@@ -206,19 +129,19 @@ void init_hardware_and_storage() {
 }
 
 int get_next_index() {
-    if (ctx.count == 0) return -1;
+    if (g_track_count == 0) return -1;
     if (ctx.shuffle) {
-        return rand() % ctx.count;
+        return rand() % g_track_count;
     }
-    return (ctx.current_index + 1) % ctx.count;
+    return (ctx.current_index + 1) % g_track_count;
 }
 
 int get_prev_index() {
-    if (ctx.count == 0) return -1;
+    if (g_track_count == 0) return -1;
     if (ctx.shuffle) {
-        return rand() % ctx.count;
+        return rand() % g_track_count;
     }
-    return (ctx.current_index - 1 + ctx.count) % ctx.count;
+    return (ctx.current_index - 1 + g_track_count) % g_track_count;
 }
 
 void *audio_playback_thread(void *arg) {
@@ -243,12 +166,16 @@ void *audio_playback_thread(void *arg) {
 
     while (1) {
         pthread_mutex_lock(&ctx.lock);
-        while (ctx.state != STATE_PLAYING || ctx.current_index < 0 || ctx.current_index >= ctx.count) {
+        while (ctx.state != STATE_PLAYING || ctx.current_index < 0 || ctx.current_index >= g_track_count) {
             pthread_cond_wait(&ctx.cond, &ctx.lock);
         }
 
         char track_path[MAX_PATH];
-        strncpy(track_path, ctx.tracks[ctx.current_index].path, MAX_PATH);
+        strncpy(track_path, g_tracks[ctx.current_index].path, MAX_PATH - 1);
+        track_path[MAX_PATH - 1] = '\0';
+        if (!g_tracks[ctx.current_index].sidecar_loaded) {
+            sidecar_load(&g_tracks[ctx.current_index]);
+        }
         ctx.tape_stop_requested = 0;
         ctx.tape_action = ACTION_NONE;
         ctx.spin_up_active = 1;
@@ -575,7 +502,7 @@ void *tcp_server_thread(void *arg) {
         if (strncmp(buf, "PLAY_INDEX ", 11) == 0) {
             int target = atoi(buf + 11) - 1;
             pthread_mutex_lock(&ctx.lock);
-            if (target >= 0 && target < ctx.count) {
+            if (target >= 0 && target < g_track_count) {
                 ctx.target_index = target;
                 ctx.tape_action = ACTION_INDEX;
                 ctx.tape_stop_requested = 1;
@@ -600,7 +527,7 @@ void *tcp_server_thread(void *arg) {
                 ctx.state = STATE_PLAYING;
                 ctx.spin_up_active = 1;
                 ctx.tape_speed = 0.15;
-                if (ctx.current_index < 0 && ctx.count > 0) ctx.current_index = 0;
+                if (ctx.current_index < 0 && g_track_count > 0) ctx.current_index = 0;
             }
             pthread_cond_signal(&ctx.cond);
             pthread_mutex_unlock(&ctx.lock);
@@ -646,20 +573,61 @@ void *tcp_server_thread(void *arg) {
             pthread_mutex_unlock(&ctx.lock);
             snprintf(resp, sizeof(resp), "{\"volume\": %d}\n", v);
         } else if (strncmp(buf, "SCAN", 4) == 0) {
-            playlist_clear();
-            scan_directory("/mnt/exUDISK");
-            scan_directory("/mnt/UDISK");
-            playlist_sort();
+            library_start_bg_scan(g_music_root);
             pthread_mutex_lock(&ctx.lock);
-            if (ctx.count > 0) {
-                if (ctx.current_index < 0) ctx.current_index = 0;
-                ctx.state = STATE_PLAYING;
-                ctx.spin_up_active = 1;
-                ctx.tape_speed = 0.15;
-                pthread_cond_signal(&ctx.cond);
-            }
-            snprintf(resp, sizeof(resp), "{\"total_tracks\": %d}\n", ctx.count);
+            snprintf(resp, sizeof(resp), "{\"total_tracks\": %d, \"albums\": %d, \"scanning\": %d}\n",
+                     g_track_count, g_album_count, library_is_scanning());
             pthread_mutex_unlock(&ctx.lock);
+        } else if (strncmp(buf, "FAV ", 4) == 0) {
+            int target = atoi(buf + 4) - 1;
+            int fav_val = 0;
+            pthread_mutex_lock(&ctx.lock);
+            if (target >= 0 && target < g_track_count) {
+                if (!g_tracks[target].sidecar_loaded) sidecar_load(&g_tracks[target]);
+                g_tracks[target].favorite = !g_tracks[target].favorite;
+                fav_val = g_tracks[target].favorite;
+                sidecar_save(&g_tracks[target]);
+            }
+            pthread_mutex_unlock(&ctx.lock);
+            snprintf(resp, sizeof(resp), "{\"index\": %d, \"favorite\": %d}\n", target + 1, fav_val);
+        } else if (strncmp(buf, "ALBUMS", 6) == 0) {
+            char big[16384];
+            int pos = 0;
+            pos += snprintf(big + pos, sizeof(big) - pos, "{\"albums\":[");
+            pthread_mutex_lock(&ctx.lock);
+            for (int a = 0; a < g_album_count && pos < (int)sizeof(big) - 256; a++) {
+                pos += snprintf(big + pos, sizeof(big) - pos,
+                    "%s{\"name\":\"%s\",\"artist\":\"%s\",\"count\":%d,\"first\":%d}",
+                    a > 0 ? "," : "", g_albums[a].name, g_albums[a].artist,
+                    g_albums[a].track_count, g_albums[a].first_track_idx + 1);
+            }
+            pthread_mutex_unlock(&ctx.lock);
+            pos += snprintf(big + pos, sizeof(big) - pos, "]}\n");
+            write(client, big, pos);
+            close(client);
+            continue;
+        } else if (strncmp(buf, "LIST", 4) == 0) {
+            int off = 0, lim = 30;
+            sscanf(buf + 4, "%d %d", &off, &lim);
+            if (off < 0) off = 0;
+            if (lim <= 0 || lim > 100) lim = 30;
+            char big[16384];
+            int pos = 0;
+            pthread_mutex_lock(&ctx.lock);
+            pos += snprintf(big + pos, sizeof(big) - pos, "{\"total\":%d,\"offset\":%d,\"tracks\":[", g_track_count, off);
+            int end = off + lim;
+            if (end > g_track_count) end = g_track_count;
+            for (int i = off; i < end && pos < (int)sizeof(big) - 300; i++) {
+                pos += snprintf(big + pos, sizeof(big) - pos,
+                    "%s{\"idx\":%d,\"num\":%d,\"title\":\"%s\",\"artist\":\"%s\",\"album\":\"%s\",\"fav\":%d}",
+                    i > off ? "," : "", i + 1, g_tracks[i].track_num,
+                    g_tracks[i].title, g_tracks[i].artist, g_tracks[i].album, g_tracks[i].favorite);
+            }
+            pthread_mutex_unlock(&ctx.lock);
+            pos += snprintf(big + pos, sizeof(big) - pos, "]}\n");
+            write(client, big, pos);
+            close(client);
+            continue;
         } else if (strncmp(buf, "EXEC ", 5) == 0) {
             const char *cmd = buf + 5;
             char exec_buf[16384];
@@ -679,13 +647,18 @@ void *tcp_server_thread(void *arg) {
         } else if (strncmp(buf, "STATUS", 6) == 0) {
             pthread_mutex_lock(&ctx.lock);
             const char *st = (ctx.state == STATE_PLAYING) ? "playing" : (ctx.state == STATE_PAUSED) ? "paused" : "stopped";
-            const char *fn = (ctx.current_index >= 0 && ctx.current_index < ctx.count) ? ctx.tracks[ctx.current_index].filename : "";
+            int valid = (ctx.current_index >= 0 && ctx.current_index < g_track_count);
+            const char *fn = valid ? g_tracks[ctx.current_index].title : "";
+            const char *art = valid ? g_tracks[ctx.current_index].artist : "";
+            const char *alb = valid ? g_tracks[ctx.current_index].album : "";
+            const char *qual = valid ? g_tracks[ctx.current_index].quality_verdict : "UNKNOWN";
+            int fav = valid ? g_tracks[ctx.current_index].favorite : 0;
             double pos_sec = ctx.sample_rate ? (double)ctx.current_pos_frames / ctx.sample_rate : 0.0;
             double dur_sec = ctx.sample_rate ? (double)ctx.total_frames / ctx.sample_rate : 0.0;
 
             snprintf(resp, sizeof(resp),
-                "{\"state\": \"%s\", \"track\": \"%s\", \"index\": %d, \"total\": %d, \"pos\": %.1f, \"dur\": %.1f, \"vol\": %d, \"shuffle\": %d}\n",
-                st, fn, ctx.current_index + 1, ctx.count, pos_sec, dur_sec, ctx.volume, ctx.shuffle);
+                "{\"state\": \"%s\", \"track\": \"%s\", \"artist\": \"%s\", \"album\": \"%s\", \"index\": %d, \"total\": %d, \"albums\": %d, \"scanning\": %d, \"pos\": %.1f, \"dur\": %.1f, \"vol\": %d, \"shuffle\": %d, \"fav\": %d, \"quality\": \"%s\"}\n",
+                st, fn, art, alb, ctx.current_index + 1, g_track_count, g_album_count, library_is_scanning(), pos_sec, dur_sec, ctx.volume, ctx.shuffle, fav, qual);
             pthread_mutex_unlock(&ctx.lock);
         }
 
@@ -719,26 +692,27 @@ int main(int argc, char **argv) {
 
     // Initialize hardware drivers & storage
     init_hardware_and_storage();
+    library_init(&ctx.lock);
 
-    // Initial scan of internal and external storage
-    scan_directory("/mnt/exUDISK");
-    scan_directory("/mnt/UDISK");
-    playlist_sort();
-
-    if (argc > 1) {
-        for (int i = 1; i < argc; i++) {
-            playlist_add(argv[i]);
-        }
-        playlist_sort();
+    if (access("/mnt/exUDISK/Music", F_OK) == 0) {
+        snprintf(g_music_root, sizeof(g_music_root), "/mnt/exUDISK/Music");
+    } else {
+        snprintf(g_music_root, sizeof(g_music_root), "/mnt/exUDISK");
     }
+
+    char cache_path[MAX_PATH];
+    snprintf(cache_path, sizeof(cache_path), "%s/.library_index.cache", g_music_root);
+    int cached = library_load_cache(cache_path);
+    printf("[DAP] Loaded %d cached tracks (%d albums). Starting background scan...\n", cached, g_album_count);
+    fflush(stdout);
+
+    library_start_bg_scan(g_music_root);
 
     pthread_mutex_lock(&ctx.lock);
-    if (ctx.count > 0) {
+    if (g_track_count > 0) {
         ctx.current_index = 0;
-        ctx.state = STATE_STOPPED;
-        printf("[DAP] Found %d tracks in storage. Ready (autoplay disabled).\n", ctx.count);
-        fflush(stdout);
     }
+    ctx.state = STATE_STOPPED;
     pthread_mutex_unlock(&ctx.lock);
 
     pthread_join(th_audio, NULL);
