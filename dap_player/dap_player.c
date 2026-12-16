@@ -150,7 +150,6 @@ void scan_directory(const char *dir_path) {
 void init_hardware_and_storage() {
     system("mount -o remount,rw,exec /mnt/UDISK 2>/dev/null");
     system("echo usb_host > /sys/devices/platform/soc@2002000/soc@2002000:usbc0@0/otg_role 2>/dev/null");
-    system("cat /sys/devices/platform/soc@2002000/soc@2002000:usbc0@0/usb_host >/dev/null 2>&1");
 
     // 1. If Music is already accessible, load audio drivers and return
     if (access("/mnt/exUDISK/Music", F_OK) == 0) {
@@ -322,6 +321,10 @@ void *audio_playback_thread(void *arg) {
 
         if (!pcm) {
             pcm = pcm_open(0, 0, PCM_OUT, &config);
+            if (pcm && !pcm_is_ready(pcm)) {
+                pcm_close(pcm);
+                pcm = NULL;
+            }
         }
 
         int fifo_count = 0;
@@ -732,11 +735,8 @@ int main(int argc, char **argv) {
     pthread_mutex_lock(&ctx.lock);
     if (ctx.count > 0) {
         ctx.current_index = 0;
-        ctx.state = STATE_PLAYING;
-        ctx.spin_up_active = 1;
-        ctx.tape_speed = 0.15;
-        pthread_cond_signal(&ctx.cond);
-        printf("[DAP] Found %d tracks in storage. Autoplaying track 1.\n", ctx.count);
+        ctx.state = STATE_STOPPED;
+        printf("[DAP] Found %d tracks in storage. Ready (autoplay disabled).\n", ctx.count);
         fflush(stdout);
     }
     pthread_mutex_unlock(&ctx.lock);
