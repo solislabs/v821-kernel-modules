@@ -194,6 +194,7 @@ static void bridge_client(int sock, const char *dev_path) {
     send_telnet_cmd(sock, TN_WILL, OPT_SUPPRESS_GA);
     send_telnet_cmd(sock, TN_DO, OPT_SUPPRESS_GA);
     send_telnet_cmd(sock, TN_WILL, OPT_COM_PORT);
+    send_telnet_cmd(sock, TN_DO, OPT_COM_PORT);
 
     uint32_t cur_baud = 115200;
     enum { ST_DATA, ST_IAC, ST_OPT, ST_SB, ST_SB_IAC } state = ST_DATA;
