@@ -22,10 +22,11 @@ jobs:
           sudo mkdir -p /opt/v821-toolchain
           sudo tar -xf nds32le-linux-musl-v5d.tar.xz -C /opt/v821-toolchain --strip-components=1
 
-      - name: Build v821_dap (Phase 3)
+      - name: Build v821_dap (Phase 4)
         run: |
           TC_PREFIX=$(ls /opt/v821-toolchain/bin/*-gcc | head -n1 | sed 's/gcc$//')
           git clone --depth 1 https://github.com/tinyalsa/tinyalsa.git tinyalsa_repo
+          curl -fSL --retry 5 https://raw.githubusercontent.com/nothings/stb/master/stb_image.h -o "$GITHUB_WORKSPACE/dap_player/stb_image.h"
           rm -rf "$GITHUB_WORKSPACE/dap_player/tinyalsa"
           mkdir -p out
           ${TC_PREFIX}gcc -O2 -static \
@@ -34,6 +35,8 @@ jobs:
             "$GITHUB_WORKSPACE/dap_player/dap_player.c" \
             "$GITHUB_WORKSPACE/dap_player/dap_library.c" \
             "$GITHUB_WORKSPACE/dap_player/dap_dsp.c" \
+            "$GITHUB_WORKSPACE/dap_player/dap_art.c" \
+            "$GITHUB_WORKSPACE/dap_player/dap_esp32.c" \
             "$GITHUB_WORKSPACE/tinyalsa_repo/src/pcm.c" \
             "$GITHUB_WORKSPACE/tinyalsa_repo/src/pcm_hw.c" \
             "$GITHUB_WORKSPACE/tinyalsa_repo/src/snd_card_plugin.c" \
@@ -41,8 +44,8 @@ jobs:
           ${TC_PREFIX}strip out/v821_dap
           ls -lh out/
 
-      - name: Upload Phase 3 binary
+      - name: Upload Phase 4 binary
         uses: actions/upload-artifact@v4
         with:
-          name: v821-v2-phase3-bundle
+          name: v821-v2-phase4-bundle
           path: out/v821_dap
