@@ -1,0 +1,218 @@
+#define _GNU_SOURCE
+#include "dap_esp32.h"
+#include "dap_art.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <termios.h>
+#include <pthread.h>
+
+static EspSnapshotProvider g_snap_cb = NULL;
+static EspCmdCallback      g_cmd_cb  = NULL;
+static volatile int        g_enabled = 1;
+static volatile int        g_connected = 0;
+static volatile int        g_force_push = 1;
+
+void esp32_link_set_enabled(int enabled) {
+    g_enabled = enabled ? 1 : 0;
+}
+
+int esp32_link_is_connected(void) {
+    return g_connected;
+}
+
+void esp32_link_force_push(void) {
+    g_force_push = 1;
+}
+
+static int open_acm(void) {
+    const char *devs[] = { "/dev/ttyACM0", "/dev/ttyACM1", "/dev/ttyUSB0" };
+    for (int i = 0; i < 3; i++) {
+        int fd = open(devs[i], O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            struct termios tty;
+            if (tcgetattr(fd, &tty) == 0) {
+                cfmakeraw(&tty);
+                cfsetispeed(&tty, B115200);
+                cfsetospeed(&tty, B115200);
+                tty.c_cflag |= (CLOCAL | CREAD | CS8);
+                tty.c_cflag &= ~(PARENB | CSTOPB | CRTSCTS);
+                tcsetattr(fd, TCSANOW, &tty);
+            }
+            printf("[ESP32] Connected on %s\n", devs[i]);
+            fflush(stdout);
+            return fd;
+        }
+    }
+    return -1;
+}
+
+static int write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    int retries = 0;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w > 0) {
+            off += (size_t)w;
+            retries = 0;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (++retries > 200) return -1;
+            usleep(1000);
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void json_esc(const char *src, char *dst, size_t sz) {
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] && j + 2 < sz; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') { dst[j++] = '\\'; dst[j++] = (char)c; }
+        else if (c >= 0x20) dst[j++] = (char)c;
+    }
+    dst[j] = '\0';
+}
+
+static void *esp32_worker(void *arg) {
+    (void)arg;
+    int fd = -1;
+    int last_track_idx = -99;
+    int last_state = -1;
+    int last_vol = -1;
+    int last_pos = -1;
+    char last_qual[48] = "";
+    char last_screen[24] = "";
+
+    static AlbumArt565 cur_art;
+    memset(&cur_art, 0, sizeof(cur_art));
+    cur_art.bg_rgb888 = 0x000000;
+    cur_art.accent_rgb888 = 0xFFFFFF;
+
+    char rx_line[512];
+    int rx_pos = 0;
+
+    while (1) {
+        if (!g_enabled) {
+            if (fd >= 0) {
+                close(fd);
+                fd = -1;
+                g_connected = 0;
+                printf("[ESP32] Link paused for RFC2217 flashing\n");
+                fflush(stdout);
+            }
+            usleep(250000);
+            continue;
+        }
+
+        if (fd < 0) {
+            fd = open_acm();
+            if (fd < 0) {
+                g_connected = 0;
+                usleep(1000000);
+                continue;
+            }
+            g_connected = 1;
+            g_force_push = 1;
+            last_track_idx = -99;
+        }
+
+        /* 1. Read any incoming @CMD lines from ESP32-C3 */
+        char tmp[128];
+        ssize_t rn = read(fd, tmp, sizeof(tmp));
+        if (rn > 0) {
+            for (ssize_t i = 0; i < rn; i++) {
+                char c = tmp[i];
+                if (c == '\n') {
+                    rx_line[rx_pos] = '\0';
+                    if (strncmp(rx_line, "@CMD ", 5) == 0 && g_cmd_cb) {
+                        g_cmd_cb(rx_line + 5);
+                    }
+                    rx_pos = 0;
+                } else if (c != '\r' && rx_pos < (int)sizeof(rx_line) - 1) {
+                    rx_line[rx_pos++] = c;
+                }
+            }
+        } else if (rn < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            close(fd);
+            fd = -1;
+            g_connected = 0;
+            continue;
+        }
+
+        /* 2. Push @JSON & @IMG565 on change or every 400ms */
+        if (g_snap_cb) {
+            EspUiSnapshot s;
+            memset(&s, 0, sizeof(s));
+            g_snap_cb(&s);
+
+            int track_changed = (s.track_idx != last_track_idx && s.track_path[0] != '\0');
+            if (track_changed) {
+                art_load_for_track(s.track_path, &cur_art);
+            }
+            s.bg_rgb888 = cur_art.bg_rgb888;
+            s.accent_rgb888 = cur_art.accent_rgb888;
+
+            int dirty = g_force_push || track_changed ||
+                        (s.state != last_state) || (s.vol != last_vol) ||
+                        (s.state == 1 && s.pos_sec != last_pos) ||
+                        (strcmp(s.quality, last_qual) != 0) ||
+                        (strcmp(s.current_screen, last_screen) != 0);
+
+            if (dirty) {
+                char et[256], ea[192], ealb[192], json[1024], hdr[64];
+                json_esc(s.title, et, sizeof(et));
+                json_esc(s.artist, ea, sizeof(ea));
+                json_esc(s.album, ealb, sizeof(ealb));
+
+                const char *st_str = (s.state == 1) ? "playing" : (s.state == 2) ? "paused" : "stopped";
+                int jlen = snprintf(json, sizeof(json),
+                    "{\"current_screen\":\"%s\",\"state\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\",\"album\":\"%s\",\"pos\":%d,\"dur\":%d,\"vol\":%d,\"mix\":%d,\"tape_fx\":%d,\"eq_profile\":%d,\"track_eq\":%d,\"fav\":%d,\"quality\":\"%s\",\"q_bits\":%d,\"q_cutoff\":%d,\"bg\":\"#%06X\",\"accent\":\"#%06X\"}\n",
+                    s.current_screen, st_str, et, ea, ealb, s.pos_sec, s.dur_sec, s.vol,
+                    s.mix_mode, s.tape_fx, s.eq_profile, s.track_eq, s.fav,
+                    s.quality, s.q_bits, s.q_cutoff,
+                    (unsigned)s.bg_rgb888, (unsigned)s.accent_rgb888);
+
+                int hlen = snprintf(hdr, sizeof(hdr), "@JSON %d\n", jlen);
+                if (write_all(fd, hdr, (size_t)hlen) < 0 || write_all(fd, json, (size_t)jlen) < 0) {
+                    close(fd); fd = -1; g_connected = 0; continue;
+                }
+
+                if ((track_changed || g_force_push) && cur_art.valid) {
+                    int ilen = snprintf(hdr, sizeof(hdr), "@IMG565 %d %d %d\n", ART_W, ART_H, ART_BYTES);
+                    if (write_all(fd, hdr, (size_t)ilen) < 0 ||
+                        write_all(fd, cur_art.pixels_swap565, ART_BYTES) < 0) {
+                        close(fd); fd = -1; g_connected = 0; continue;
+                    }
+                }
+
+                last_track_idx = s.track_idx;
+                last_state = s.state;
+                last_vol = s.vol;
+                last_pos = s.pos_sec;
+                snprintf(last_qual, sizeof(last_qual), "%s", s.quality);
+                snprintf(last_screen, sizeof(last_screen), "%s", s.current_screen);
+                g_force_push = 0;
+            }
+        }
+        usleep(120000);
+    }
+    return NULL;
+}
+
+void esp32_link_start(EspSnapshotProvider snap_cb, EspCmdCallback cmd_cb) {
+    g_snap_cb = snap_cb;
+    g_cmd_cb = cmd_cb;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+    pthread_create(&th, &attr, esp32_worker, NULL);
+    pthread_attr_destroy(&attr);
+}
