@@ -52,7 +52,7 @@ int  sidecar_save(const TrackMeta *t);
 void read_audio_tags(const char *path, TrackMeta *t);
 
 /* Background scanner & instant cache */
-void library_init(pthread_mutex_t *lock);
+void library_init(pthread_mutex_t *lock, int *current_index_ptr);
 int  library_load_cache(const char *cache_path);
 int  library_save_cache(const char *cache_path);
 void library_start_bg_scan(const char *music_root);
