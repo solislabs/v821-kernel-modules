@@ -28,6 +28,7 @@
 #include <time.h>
 #include "dap_library.h"
 #include "dap_dsp.h"
+#include "dap_esp32.h"
 
 #define SETTINGS_PATH "/mnt/UDISK/dap_settings.cfg"
 #define PORT 8888
@@ -68,6 +69,7 @@ typedef struct {
     int pending_skip_idx;
     char recent_artists[5][96];
     int recent_artist_pos;
+    char current_screen[24];
     pthread_mutex_t lock;
     pthread_cond_t cond;
 } PlayerContext;
@@ -894,6 +896,38 @@ void *tcp_server_thread(void *arg) {
             }
             pthread_mutex_unlock(&ctx.lock);
             snprintf(resp, sizeof(resp), "{\"index\": %d, \"favorite\": %d}\n", target + 1, fav_val);
+        } else if (strncmp(buf, "SCREEN ", 7) == 0) {
+            pthread_mutex_lock(&ctx.lock);
+            snprintf(ctx.current_screen, sizeof(ctx.current_screen), "%s", buf + 7);
+            pthread_mutex_unlock(&ctx.lock);
+            esp32_link_force_push();
+            snprintf(resp, sizeof(resp), "{\"screen\": \"%s\"}\n", ctx.current_screen);
+        } else if (strncmp(buf, "ESP_LINK ", 9) == 0) {
+            int en = atoi(buf + 9) ? 1 : 0;
+            esp32_link_set_enabled(en);
+            snprintf(resp, sizeof(resp), "{\"esp_link\": %d, \"connected\": %d}\n", en, esp32_link_is_connected());
+        } else if (strncmp(buf, "FAVORITES", 9) == 0) {
+            char big[16384];
+            int pos = 0;
+            pos += snprintf(big + pos, sizeof(big) - pos, "{\"favorites\":[");
+            int first = 1;
+            char e_title[256], e_art[192];
+            pthread_mutex_lock(&ctx.lock);
+            for (int i = 0; i < g_track_count && pos < (int)sizeof(big) - 300; i++) {
+                if (g_tracks[i].favorite) {
+                    json_escape(g_tracks[i].title, e_title, sizeof(e_title));
+                    json_escape(g_tracks[i].artist, e_art, sizeof(e_art));
+                    pos += snprintf(big + pos, sizeof(big) - pos,
+                        "%s{\"idx\":%d,\"title\":\"%s\",\"artist\":\"%s\"}",
+                        first ? "" : ",", i + 1, e_title, e_art);
+                    first = 0;
+                }
+            }
+            pthread_mutex_unlock(&ctx.lock);
+            pos += snprintf(big + pos, sizeof(big) - pos, "]}\n");
+            write(client, big, pos);
+            close(client);
+            continue;
         } else if (strncmp(buf, "ALBUMS", 6) == 0) {
             char big[16384];
             int pos = 0;
@@ -990,6 +1024,55 @@ void *tcp_server_thread(void *arg) {
     return NULL;
 }
 
+static void esp_snapshot_cb(EspUiSnapshot *out) {
+    pthread_mutex_lock(&ctx.lock);
+    snprintf(out->current_screen, sizeof(out->current_screen), "%s", ctx.current_screen[0] ? ctx.current_screen : "player");
+    out->track_idx = ctx.current_index;
+    if (ctx.current_index >= 0 && ctx.current_index < g_track_count) {
+        TrackMeta *t = &g_tracks[ctx.current_index];
+        snprintf(out->title, sizeof(out->title), "%s", t->title);
+        snprintf(out->artist, sizeof(out->artist), "%s", t->artist);
+        snprintf(out->album, sizeof(out->album), "%s", t->album);
+        snprintf(out->track_path, sizeof(out->track_path), "%s", t->path);
+        snprintf(out->quality, sizeof(out->quality), "%s", t->quality_verdict);
+        out->q_bits = t->quality_bits_real;
+        out->q_cutoff = t->quality_cutoff_hz;
+        out->track_eq = t->eq_custom;
+        out->fav = t->favorite;
+    } else {
+        snprintf(out->title, sizeof(out->title), "Reflect DAP");
+        snprintf(out->quality, sizeof(out->quality), "READY");
+    }
+    out->state = (ctx.state == STATE_PLAYING) ? 1 : (ctx.state == STATE_PAUSED) ? 2 : 0;
+    out->pos_sec = ctx.sample_rate ? (int)(ctx.current_pos_frames / ctx.sample_rate) : 0;
+    out->dur_sec = ctx.sample_rate ? (int)(ctx.total_frames / ctx.sample_rate) : 0;
+    out->vol = ctx.volume;
+    out->mix_mode = g_settings.mix_mode;
+    out->tape_fx = g_settings.tape_fx_enabled;
+    out->eq_profile = g_settings.active_eq_profile;
+    pthread_mutex_unlock(&ctx.lock);
+}
+
+static void esp_cmd_cb(const char *cmd) {
+    pthread_mutex_lock(&ctx.lock);
+    if (strstr(cmd, "\"next\"")) {
+        ctx.tape_action = ACTION_NEXT; ctx.tape_stop_requested = 1; pthread_cond_signal(&ctx.cond);
+    } else if (strstr(cmd, "\"prev\"")) {
+        ctx.tape_action = ACTION_PREV; ctx.tape_stop_requested = 1; pthread_cond_signal(&ctx.cond);
+    } else if (strstr(cmd, "\"toggle\"") || strstr(cmd, "\"play\"") || strstr(cmd, "\"pause\"")) {
+        if (ctx.state == STATE_PLAYING) {
+            ctx.tape_action = ACTION_PAUSE; ctx.tape_stop_requested = 1;
+        } else {
+            ctx.state = STATE_PLAYING;
+            ctx.spin_up_active = g_settings.tape_fx_enabled ? 1 : 0;
+            ctx.tape_speed = g_settings.tape_fx_enabled ? 0.15 : 1.0;
+            if (ctx.current_index < 0 && g_track_count > 0) ctx.current_index = get_next_index();
+            pthread_cond_signal(&ctx.cond);
+        }
+    }
+    pthread_mutex_unlock(&ctx.lock);
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGHUP, SIG_IGN);
@@ -1006,6 +1089,7 @@ int main(int argc, char **argv) {
     ctx.shuffle = (g_settings.mix_mode > 0) ? 1 : 0;
     ctx.tape_speed = 1.0;
     ctx.eq_dirty = 1;
+    snprintf(ctx.current_screen, sizeof(ctx.current_screen), "player");
     pthread_mutex_init(&ctx.lock, NULL);
     pthread_cond_init(&ctx.cond, NULL);
 
@@ -1019,7 +1103,8 @@ int main(int argc, char **argv) {
 
     // Initialize hardware drivers & storage
     init_hardware_and_storage();
-    library_init(&ctx.lock);
+    library_init(&ctx.lock, &ctx.current_index);
+    esp32_link_start(esp_snapshot_cb, esp_cmd_cb);
 
     if (access("/mnt/exUDISK/Music", F_OK) == 0) {
         snprintf(g_music_root, sizeof(g_music_root), "/mnt/exUDISK/Music");
