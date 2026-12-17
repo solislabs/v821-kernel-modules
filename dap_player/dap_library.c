@@ -18,11 +18,13 @@ AlbumInfo g_albums[MAX_ALBUMS];
 int       g_album_count = 0;
 
 static pthread_mutex_t *g_lock = NULL;
+static int *g_cur_idx_ptr = NULL;
 static volatile int g_scanning = 0;
 static char g_scan_root[MAX_PATH] = "/mnt/exUDISK/Music";
 
-void library_init(pthread_mutex_t *lock) {
+void library_init(pthread_mutex_t *lock, int *current_index_ptr) {
     g_lock = lock;
+    g_cur_idx_ptr = current_index_ptr;
 }
 
 int library_is_scanning(void) {
@@ -481,8 +483,20 @@ static void *bg_scanner_worker(void *arg) {
     bg_scan_dir(g_scan_root);
 
     pthread_mutex_lock(g_lock);
+    char cur_path[MAX_PATH] = "";
+    if (g_cur_idx_ptr && *g_cur_idx_ptr >= 0 && *g_cur_idx_ptr < g_track_count) {
+        snprintf(cur_path, sizeof(cur_path), "%s", g_tracks[*g_cur_idx_ptr].path);
+    }
     library_sort_locked();
     library_rebuild_albums_locked();
+    if (cur_path[0] && g_cur_idx_ptr) {
+        for (int i = 0; i < g_track_count; i++) {
+            if (strcmp(g_tracks[i].path, cur_path) == 0) {
+                *g_cur_idx_ptr = i;
+                break;
+            }
+        }
+    }
     int total = g_track_count;
     int albums = g_album_count;
     pthread_mutex_unlock(g_lock);
