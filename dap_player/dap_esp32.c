@@ -35,7 +35,10 @@ static void pwm_write_int(int fd, uint32_t val) {
     if (fd < 0) return;
     char buf[16];
     int n = snprintf(buf, sizeof(buf), "%u", (unsigned)val);
-    if (n > 0) (void)write(fd, buf, (size_t)n);
+    if (n > 0) {
+        lseek(fd, 0, SEEK_SET);
+        (void)write(fd, buf, (size_t)n);
+    }
 }
 
 static void *led_worker(void *arg) {
@@ -50,7 +53,7 @@ static void *led_worker(void *arg) {
         snprintf(p, sizeof(p), "/sys/class/pwm/pwmchip0/pwm%s/period", pins[i]);
         pwm_write_str(p, "1000000");
         snprintf(p, sizeof(p), "/sys/class/pwm/pwmchip0/pwm%s/duty_cycle", pins[i]);
-        pwm_write_str(p, "1000000"); /* common-anode active-LOW: 1000000 = OFF */
+        pwm_write_str(p, "0"); /* active-HIGH: 0 = OFF */
         snprintf(p, sizeof(p), "/sys/class/pwm/pwmchip0/pwm%s/enable", pins[i]);
         pwm_write_str(p, "1");
     }
@@ -83,15 +86,15 @@ static void *led_worker(void *arg) {
                 float t = (float)s / 39.0f;
                 float e = 0.5f * (1.0f - cosf(2.0f * 3.14159265f * t));
                 float g = e * e; /* perceptual gamma ease in-out */
-                /* Common-anode active-LOW LED: 1000000 = OFF, 0 = MAX */
-                pwm_write_int(fd_r, 1000000U - (uint32_t)(rf * g * 1000000.0f));
-                pwm_write_int(fd_g, 1000000U - (uint32_t)(gf * g * 1000000.0f));
-                pwm_write_int(fd_b, 1000000U - (uint32_t)(bf * g * 1000000.0f));
+                /* Active-HIGH LED: 0 = OFF, 1000000 = MAX */
+                pwm_write_int(fd_r, (uint32_t)(rf * g * 1000000.0f));
+                pwm_write_int(fd_g, (uint32_t)(gf * g * 1000000.0f));
+                pwm_write_int(fd_b, (uint32_t)(bf * g * 1000000.0f));
                 usleep(22000);
             }
-            pwm_write_int(fd_r, 1000000U);
-            pwm_write_int(fd_g, 1000000U);
-            pwm_write_int(fd_b, 1000000U);
+            pwm_write_int(fd_r, 0U);
+            pwm_write_int(fd_g, 0U);
+            pwm_write_int(fd_b, 0U);
             if (c + 1 < count) usleep(120000);
         }
     }
