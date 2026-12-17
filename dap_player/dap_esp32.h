@@ -33,5 +33,6 @@ void esp32_link_start(EspSnapshotProvider snap_cb, EspCmdCallback cmd_cb);
 void esp32_link_set_enabled(int enabled);
 int  esp32_link_is_connected(void);
 void esp32_link_force_push(void);
+void led_pulse_async(uint32_t rgb888, int count);
 
 #endif /* DAP_ESP32_H */

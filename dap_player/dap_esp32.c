@@ -9,12 +9,103 @@
 #include <errno.h>
 #include <termios.h>
 #include <pthread.h>
+#include <math.h>
 
 static EspSnapshotProvider g_snap_cb = NULL;
 static EspCmdCallback      g_cmd_cb  = NULL;
 static volatile int        g_enabled = 1;
 static volatile int        g_connected = 0;
 static volatile int        g_force_push = 1;
+
+static pthread_mutex_t g_led_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_led_cond = PTHREAD_COND_INITIALIZER;
+static uint32_t        g_led_rgb = 0xFFFFFF;
+static int             g_led_count = 0;
+static int             g_led_pending = 0;
+
+static void pwm_write_str(const char *path, const char *val) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)write(fd, val, strlen(val));
+        close(fd);
+    }
+}
+
+static void pwm_write_int(int fd, uint32_t val) {
+    if (fd < 0) return;
+    char buf[16];
+    int n = snprintf(buf, sizeof(buf), "%u", (unsigned)val);
+    if (n > 0) (void)write(fd, buf, (size_t)n);
+}
+
+static void *led_worker(void *arg) {
+    (void)arg;
+    const char *pins[] = { "7", "8", "9" };
+    for (int i = 0; i < 3; i++) {
+        char p[64];
+        snprintf(p, sizeof(p), "/sys/class/pwm/pwmchip0/pwm%s", pins[i]);
+        if (access(p, F_OK) != 0) {
+            pwm_write_str("/sys/class/pwm/pwmchip0/export", pins[i]);
+        }
+        snprintf(p, sizeof(p), "/sys/class/pwm/pwmchip0/pwm%s/period", pins[i]);
+        pwm_write_str(p, "1000000");
+        snprintf(p, sizeof(p), "/sys/class/pwm/pwmchip0/pwm%s/duty_cycle", pins[i]);
+        pwm_write_str(p, "0");
+        snprintf(p, sizeof(p), "/sys/class/pwm/pwmchip0/pwm%s/enable", pins[i]);
+        pwm_write_str(p, "1");
+    }
+
+    int fd_r = open("/sys/class/pwm/pwmchip0/pwm7/duty_cycle", O_WRONLY | O_CLOEXEC);
+    int fd_g = open("/sys/class/pwm/pwmchip0/pwm8/duty_cycle", O_WRONLY | O_CLOEXEC);
+    int fd_b = open("/sys/class/pwm/pwmchip0/pwm9/duty_cycle", O_WRONLY | O_CLOEXEC);
+
+    while (1) {
+        pthread_mutex_lock(&g_led_lock);
+        while (!g_led_pending) {
+            pthread_cond_wait(&g_led_cond, &g_led_lock);
+        }
+        uint32_t rgb = g_led_rgb;
+        int count = g_led_count;
+        g_led_pending = 0;
+        pthread_mutex_unlock(&g_led_lock);
+
+        float rf = (float)((rgb >> 16) & 0xFF) / 255.0f;
+        float gf = (float)((rgb >> 8) & 0xFF) / 255.0f;
+        float bf = (float)(rgb & 0xFF) / 255.0f;
+
+        for (int c = 0; c < count; c++) {
+            for (int s = 0; s < 40; s++) {
+                pthread_mutex_lock(&g_led_lock);
+                int abort_now = g_led_pending;
+                pthread_mutex_unlock(&g_led_lock);
+                if (abort_now) break;
+
+                float t = (float)s / 39.0f;
+                float e = 0.5f * (1.0f - cosf(2.0f * 3.14159265f * t));
+                float g = e * e; /* perceptual gamma ease in-out */
+                pwm_write_int(fd_r, (uint32_t)(rf * g * 1000000.0f));
+                pwm_write_int(fd_g, (uint32_t)(gf * g * 1000000.0f));
+                pwm_write_int(fd_b, (uint32_t)(bf * g * 1000000.0f));
+                usleep(22000);
+            }
+            pwm_write_int(fd_r, 0);
+            pwm_write_int(fd_g, 0);
+            pwm_write_int(fd_b, 0);
+            if (c + 1 < count) usleep(120000);
+        }
+    }
+    return NULL;
+}
+
+void led_pulse_async(uint32_t rgb888, int count) {
+    if (count <= 0) return;
+    pthread_mutex_lock(&g_led_lock);
+    g_led_rgb = rgb888;
+    g_led_count = count;
+    g_led_pending = 1;
+    pthread_cond_signal(&g_led_cond);
+    pthread_mutex_unlock(&g_led_lock);
+}
 
 void esp32_link_set_enabled(int enabled) {
     g_enabled = enabled ? 1 : 0;
@@ -154,6 +245,7 @@ static void *esp32_worker(void *arg) {
             int track_changed = (s.track_idx != last_track_idx && s.track_path[0] != '\0');
             if (track_changed) {
                 art_load_for_track(s.track_path, &cur_art);
+                led_pulse_async(cur_art.valid ? cur_art.accent_rgb888 : 0xFFFFFF, 1);
             }
             s.bg_rgb888 = cur_art.bg_rgb888;
             s.accent_rgb888 = cur_art.accent_rgb888;
@@ -208,6 +300,16 @@ static void *esp32_worker(void *arg) {
 void esp32_link_start(EspSnapshotProvider snap_cb, EspCmdCallback cmd_cb) {
     g_snap_cb = snap_cb;
     g_cmd_cb = cmd_cb;
+
+    pthread_t lth;
+    pthread_attr_t lattr;
+    pthread_attr_init(&lattr);
+    pthread_attr_setdetachstate(&lattr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&lattr, 64 * 1024);
+    pthread_create(&lth, &lattr, led_worker, NULL);
+    pthread_attr_destroy(&lattr);
+    led_pulse_async(0xFFFFFF, 2);
+
     pthread_t th;
     pthread_attr_t attr;
     pthread_attr_init(&attr);

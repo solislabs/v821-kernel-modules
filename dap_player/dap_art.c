@@ -8,6 +8,7 @@
 #include <strings.h>
 #include <unistd.h>
 #include <math.h>
+#include <dirent.h>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_HDR
@@ -230,13 +231,29 @@ int art_load_for_track(const char *track_path, AlbumArt565 *out) {
     }
 
     if (!decoded && !is_root_music) {
-        const char *names[] = { "cover.jpg", "cover.png", "folder.jpg", "front.jpg", "Cover.jpg" };
-        for (int i = 0; i < 5; i++) {
+        const char *names[] = { "cover.jpg", "cover.png", "folder.jpg", "front.jpg", "Cover.jpg", "Telegram-FLACSong.jpg" };
+        for (int i = 0; i < 6; i++) {
             char fpath[560];
             snprintf(fpath, sizeof(fpath), "%s/%s", dir, names[i]);
             if (access(fpath, R_OK) == 0) {
                 decoded = stbi_load(fpath, &w, &h, &comp, 3);
                 if (decoded) break;
+            }
+        }
+        if (!decoded) {
+            DIR *dp = opendir(dir);
+            if (dp) {
+                struct dirent *de;
+                while ((de = readdir(dp)) != NULL) {
+                    const char *e = strrchr(de->d_name, '.');
+                    if (e && (strcasecmp(e, ".jpg") == 0 || strcasecmp(e, ".jpeg") == 0 || strcasecmp(e, ".png") == 0)) {
+                        char fpath[560];
+                        snprintf(fpath, sizeof(fpath), "%s/%s", dir, de->d_name);
+                        decoded = stbi_load(fpath, &w, &h, &comp, 3);
+                        if (decoded) break;
+                    }
+                }
+                closedir(dp);
             }
         }
     }
@@ -291,6 +308,7 @@ int art_load_for_track(const char *track_path, AlbumArt565 *out) {
             fflush(cfp);
             fsync(fileno(cfp));
             fclose(cfp);
+            unlink(cache_path);
             rename(tmp_path, cache_path);
         }
     }
