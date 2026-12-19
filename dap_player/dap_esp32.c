@@ -181,6 +181,7 @@ static void *esp32_worker(void *arg) {
     int last_state = -1;
     int last_vol = -1;
     int last_pos = -1;
+    int last_cursor = -1;
     char last_qual[48] = "";
     char last_screen[24] = "";
 
@@ -257,6 +258,7 @@ static void *esp32_worker(void *arg) {
             int dirty = g_force_push || track_changed ||
                         (s.state != last_state) || (s.vol != last_vol) ||
                         (s.state == 1 && s.pos_sec != last_pos) ||
+                        (s.menu_cursor != last_cursor) ||
                         (strcmp(s.quality, last_qual) != 0) ||
                         (strcmp(s.current_screen, last_screen) != 0);
 
@@ -268,9 +270,9 @@ static void *esp32_worker(void *arg) {
 
                 const char *st_str = (s.state == 1) ? "playing" : (s.state == 2) ? "paused" : "stopped";
                 int jlen = snprintf(json, sizeof(json),
-                    "{\"current_screen\":\"%s\",\"state\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\",\"album\":\"%s\",\"pos\":%d,\"dur\":%d,\"vol\":%d,\"mix\":%d,\"tape_fx\":%d,\"eq_profile\":%d,\"track_eq\":%d,\"fav\":%d,\"quality\":\"%s\",\"q_bits\":%d,\"q_cutoff\":%d,\"bg\":\"#%06X\",\"accent\":\"#%06X\"}\n",
+                    "{\"current_screen\":\"%s\",\"state\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\",\"album\":\"%s\",\"pos\":%d,\"dur\":%d,\"vol\":%d,\"mix\":%d,\"tape_fx\":%d,\"eq_profile\":%d,\"track_eq\":%d,\"fav\":%d,\"cursor\":%d,\"quality\":\"%s\",\"q_bits\":%d,\"q_cutoff\":%d,\"bg\":\"#%06X\",\"accent\":\"#%06X\"}\n",
                     s.current_screen, st_str, et, ea, ealb, s.pos_sec, s.dur_sec, s.vol,
-                    s.mix_mode, s.tape_fx, s.eq_profile, s.track_eq, s.fav,
+                    s.mix_mode, s.tape_fx, s.eq_profile, s.track_eq, s.fav, s.menu_cursor,
                     s.quality, s.q_bits, s.q_cutoff,
                     (unsigned)s.bg_rgb888, (unsigned)s.accent_rgb888);
 
@@ -291,6 +293,7 @@ static void *esp32_worker(void *arg) {
                 last_state = s.state;
                 last_vol = s.vol;
                 last_pos = s.pos_sec;
+                last_cursor = s.menu_cursor;
                 snprintf(last_qual, sizeof(last_qual), "%s", s.quality);
                 snprintf(last_screen, sizeof(last_screen), "%s", s.current_screen);
                 g_force_push = 0;

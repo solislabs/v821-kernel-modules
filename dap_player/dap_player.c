@@ -70,6 +70,10 @@ typedef struct {
     char recent_artists[5][96];
     int recent_artist_pos;
     char current_screen[24];
+    int menu_cursor;
+    int seek_requested;
+    int seek_is_relative;
+    int64_t seek_arg_frames;
     pthread_mutex_t lock;
     pthread_cond_t cond;
 } PlayerContext;
@@ -435,6 +439,10 @@ void *audio_playback_thread(void *arg) {
             int spin_up = ctx.spin_up_active;
             double speed = ctx.tape_speed;
             int vol = ctx.volume;
+            int do_seek = ctx.seek_requested;
+            int seek_rel = ctx.seek_is_relative;
+            int64_t seek_arg = ctx.seek_arg_frames;
+            if (do_seek) ctx.seek_requested = 0;
             if (ctx.eq_dirty) {
                 eq_configure(&eq, srate, g_settings.eq_profiles[g_settings.active_eq_profile],
                              g_tracks[playing_idx].eq_custom, g_tracks[playing_idx].eq_bands);
@@ -450,6 +458,28 @@ void *audio_playback_thread(void *arg) {
                 completed_marked = 1;
             }
             pthread_mutex_unlock(&ctx.lock);
+
+            // Handle tape-scrub SEEK / SEEK_REL
+            if (do_seek && srate > 0 && total_f > 0) {
+                int64_t nf = seek_rel ? ((int64_t)ctx.current_pos_frames + seek_arg) : seek_arg;
+                if (nf < 0) nf = 0;
+                if ((uint64_t)nf >= total_f) nf = (int64_t)total_f - 1;
+                if (codec == 1 && flac) drflac_seek_to_pcm_frame(flac, (drflac_uint64)nf);
+                else if (codec == 2 && wav) drwav_seek_to_pcm_frame(wav, (drwav_uint64)nf);
+                else if (codec == 3) mp3dec_ex_seek(&mp3, (uint64_t)nf * (uint64_t)ch);
+                fifo_count = 0;
+                frac_pos = 0.0;
+                pthread_mutex_lock(&ctx.lock);
+                ctx.current_pos_frames = (uint64_t)nf;
+                if (g_settings.tape_fx_enabled) {
+                    ctx.tape_speed = 0.35;
+                    ctx.spin_up_active = 1;
+                    speed = 0.35;
+                    spin_up = 1;
+                }
+                pthread_mutex_unlock(&ctx.lock);
+                esp32_link_force_push();
+            }
 
             // Spin-up logic (0.15 -> 1.0)
             if (spin_up) {
@@ -899,9 +929,100 @@ void *tcp_server_thread(void *arg) {
         } else if (strncmp(buf, "SCREEN ", 7) == 0) {
             pthread_mutex_lock(&ctx.lock);
             snprintf(ctx.current_screen, sizeof(ctx.current_screen), "%s", buf + 7);
+            ctx.menu_cursor = 0;
             pthread_mutex_unlock(&ctx.lock);
             esp32_link_force_push();
-            snprintf(resp, sizeof(resp), "{\"screen\": \"%s\"}\n", ctx.current_screen);
+            snprintf(resp, sizeof(resp), "{\"screen\": \"%s\", \"cursor\": 0}\n", ctx.current_screen);
+        } else if (strncmp(buf, "SEEK_REL ", 9) == 0) {
+            int dsec = atoi(buf + 9);
+            pthread_mutex_lock(&ctx.lock);
+            if (ctx.sample_rate > 0) {
+                ctx.seek_is_relative = 1;
+                ctx.seek_arg_frames = (int64_t)dsec * (int64_t)ctx.sample_rate;
+                ctx.seek_requested = 1;
+                pthread_cond_signal(&ctx.cond);
+            }
+            pthread_mutex_unlock(&ctx.lock);
+            snprintf(resp, sizeof(resp), "{\"seek_rel\": %d}\n", dsec);
+        } else if (strncmp(buf, "SEEK ", 5) == 0) {
+            double pct = atof(buf + 5);
+            if (pct < 0.0) pct = 0.0;
+            if (pct > 100.0) pct = 100.0;
+            pthread_mutex_lock(&ctx.lock);
+            if (ctx.total_frames > 0) {
+                ctx.seek_is_relative = 0;
+                ctx.seek_arg_frames = (int64_t)((pct / 100.0) * (double)ctx.total_frames);
+                ctx.seek_requested = 1;
+                pthread_cond_signal(&ctx.cond);
+            }
+            pthread_mutex_unlock(&ctx.lock);
+            snprintf(resp, sizeof(resp), "{\"seek_pct\": %.1f}\n", pct);
+        } else if (strncmp(buf, "ENCODER ", 8) == 0) {
+            int delta = atoi(buf + 8);
+            int cur_val = 0;
+            pthread_mutex_lock(&ctx.lock);
+            if (strcmp(ctx.current_screen, "player") == 0 || ctx.current_screen[0] == '\0') {
+                int v = ctx.volume + delta;
+                if (v < 0) v = 0;
+                if (v > 40) v = 40;
+                ctx.volume = v;
+                g_settings.master_volume = v;
+                settings_save();
+                cur_val = v;
+            } else {
+                int max_items = 4;
+                if (strcmp(ctx.current_screen, "settings") == 0) max_items = 3;
+                else if (strcmp(ctx.current_screen, "equalizer") == 0) max_items = 3;
+                else if (strcmp(ctx.current_screen, "mixes") == 0) max_items = 4;
+                int c = ctx.menu_cursor + delta;
+                if (c < 0) c = 0;
+                if (c >= max_items) c = max_items - 1;
+                ctx.menu_cursor = c;
+                cur_val = c;
+            }
+            pthread_mutex_unlock(&ctx.lock);
+            esp32_link_force_push();
+            snprintf(resp, sizeof(resp), "{\"encoder_val\": %d}\n", cur_val);
+        } else if (strncmp(buf, "NAV_OK", 6) == 0) {
+            pthread_mutex_lock(&ctx.lock);
+            if (strcmp(ctx.current_screen, "player") == 0 || ctx.current_screen[0] == '\0') {
+                if (ctx.state == STATE_PLAYING) {
+                    ctx.tape_action = ACTION_PAUSE;
+                    ctx.tape_stop_requested = 1;
+                } else {
+                    ctx.state = STATE_PLAYING;
+                    ctx.spin_up_active = g_settings.tape_fx_enabled ? 1 : 0;
+                    ctx.tape_speed = g_settings.tape_fx_enabled ? 0.15 : 1.0;
+                    ctx.tape_stop_requested = 0;
+                }
+                pthread_cond_signal(&ctx.cond);
+            } else if (strcmp(ctx.current_screen, "settings") == 0) {
+                if (ctx.menu_cursor == 0) {
+                    g_settings.tape_fx_enabled = !g_settings.tape_fx_enabled;
+                    settings_save();
+                } else if (ctx.menu_cursor == 2) {
+                    g_settings.active_eq_profile = (g_settings.active_eq_profile % 3) + 1;
+                    ctx.eq_dirty = 1;
+                    settings_save();
+                }
+            } else if (strcmp(ctx.current_screen, "mixes") == 0) {
+                g_settings.mix_mode = ctx.menu_cursor % 4;
+                ctx.shuffle = (g_settings.mix_mode != 0) ? 1 : 0;
+                settings_save();
+            } else if (strcmp(ctx.current_screen, "equalizer") == 0) {
+                g_settings.active_eq_profile = (ctx.menu_cursor % 3) + 1;
+                ctx.eq_dirty = 1;
+                settings_save();
+            } else if (strcmp(ctx.current_screen, "favorites") == 0) {
+                if (ctx.current_index >= 0 && ctx.current_index < g_track_count) {
+                    if (!g_tracks[ctx.current_index].sidecar_loaded) sidecar_load(&g_tracks[ctx.current_index]);
+                    g_tracks[ctx.current_index].favorite = !g_tracks[ctx.current_index].favorite;
+                    sidecar_save(&g_tracks[ctx.current_index]);
+                }
+            }
+            pthread_mutex_unlock(&ctx.lock);
+            esp32_link_force_push();
+            snprintf(resp, sizeof(resp), "{\"nav_ok\": 1}\n");
         } else if (strncmp(buf, "ESP_LINK ", 9) == 0) {
             int en = atoi(buf + 9) ? 1 : 0;
             esp32_link_set_enabled(en);
@@ -1050,6 +1171,7 @@ static void esp_snapshot_cb(EspUiSnapshot *out) {
     out->mix_mode = g_settings.mix_mode;
     out->tape_fx = g_settings.tape_fx_enabled;
     out->eq_profile = g_settings.active_eq_profile;
+    out->menu_cursor = ctx.menu_cursor;
     pthread_mutex_unlock(&ctx.lock);
 }
 

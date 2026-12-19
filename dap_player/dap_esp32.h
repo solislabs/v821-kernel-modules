@@ -19,6 +19,7 @@ typedef struct {
     int      eq_profile;
     int      track_eq;
     int      fav;
+    int      menu_cursor;
     char     quality[48];
     int      q_bits;
     int      q_cutoff;
