@@ -464,9 +464,9 @@ void *audio_playback_thread(void *arg) {
                 int64_t nf = seek_rel ? ((int64_t)ctx.current_pos_frames + seek_arg) : seek_arg;
                 if (nf < 0) nf = 0;
                 if ((uint64_t)nf >= total_f) nf = (int64_t)total_f - 1;
-                if (codec == 1 && flac) drflac_seek_to_pcm_frame(flac, (drflac_uint64)nf);
-                else if (codec == 2 && wav) drwav_seek_to_pcm_frame(wav, (drwav_uint64)nf);
-                else if (codec == 3) mp3dec_ex_seek(&mp3, (uint64_t)nf * (uint64_t)ch);
+                if (flac) drflac_seek_to_pcm_frame(flac, (drflac_uint64)nf);
+                else if (is_wav) drwav_seek_to_pcm_frame(&wav, (drwav_uint64)nf);
+                else if (is_mp3) mp3dec_ex_seek(&mp3, (uint64_t)nf * (uint64_t)ch);
                 fifo_count = 0;
                 frac_pos = 0.0;
                 pthread_mutex_lock(&ctx.lock);
@@ -967,7 +967,7 @@ void *tcp_server_thread(void *arg) {
                 if (v > 40) v = 40;
                 ctx.volume = v;
                 g_settings.master_volume = v;
-                settings_save();
+                settings_save(&g_settings);
                 cur_val = v;
             } else {
                 int max_items = 4;
@@ -999,20 +999,20 @@ void *tcp_server_thread(void *arg) {
             } else if (strcmp(ctx.current_screen, "settings") == 0) {
                 if (ctx.menu_cursor == 0) {
                     g_settings.tape_fx_enabled = !g_settings.tape_fx_enabled;
-                    settings_save();
+                    settings_save(&g_settings);
                 } else if (ctx.menu_cursor == 2) {
                     g_settings.active_eq_profile = (g_settings.active_eq_profile % 3) + 1;
                     ctx.eq_dirty = 1;
-                    settings_save();
+                    settings_save(&g_settings);
                 }
             } else if (strcmp(ctx.current_screen, "mixes") == 0) {
                 g_settings.mix_mode = ctx.menu_cursor % 4;
                 ctx.shuffle = (g_settings.mix_mode != 0) ? 1 : 0;
-                settings_save();
+                settings_save(&g_settings);
             } else if (strcmp(ctx.current_screen, "equalizer") == 0) {
                 g_settings.active_eq_profile = (ctx.menu_cursor % 3) + 1;
                 ctx.eq_dirty = 1;
-                settings_save();
+                settings_save(&g_settings);
             } else if (strcmp(ctx.current_screen, "favorites") == 0) {
                 if (ctx.current_index >= 0 && ctx.current_index < g_track_count) {
                     if (!g_tracks[ctx.current_index].sidecar_loaded) sidecar_load(&g_tracks[ctx.current_index]);
