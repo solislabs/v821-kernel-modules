@@ -13,13 +13,17 @@
 DapSettings g_settings = {
     .active_eq_profile = 0,
     .eq_profiles = {
-        { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }, /* Profile 0: Flat */
-        { 3.5f, 2.0f, 0.0f,-1.0f, 0.5f, 2.0f, 3.0f }, /* Profile 1: V-Punch */
-        {-1.0f, 0.0f, 1.5f, 2.5f, 2.0f, 0.5f,-0.5f }  /* Profile 2: Vocal/Mid */
+        { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }, /* Profile 1 */
+        { 3.5f, 2.0f, 0.0f,-1.0f, 0.5f, 2.0f, 3.0f }, /* Profile 2 */
+        {-1.0f, 0.0f, 1.5f, 2.5f, 2.0f, 0.5f,-0.5f }  /* Profile 3 */
     },
     .tape_fx_enabled = 1,
+    .lufs_enabled = 1,
+    .bg_style = 0,
+    .sleep_timer_min = 0,
+    .boot_count = 0,
     .mix_mode = 0,
-    .master_volume = 30
+    .master_volume = 20
 };
 
 static const float EQ_FREQS[EQ_BANDS] = {
@@ -44,6 +48,16 @@ int settings_load(const char *path) {
             if (p >= 0 && p < 3) g_settings.active_eq_profile = p;
         } else if (strcmp(k, "tape_fx_enabled") == 0) {
             g_settings.tape_fx_enabled = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "lufs_enabled") == 0) {
+            g_settings.lufs_enabled = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "bg_style") == 0) {
+            int b = atoi(v);
+            if (b >= 0 && b <= 3) g_settings.bg_style = b;
+        } else if (strcmp(k, "sleep_timer_min") == 0) {
+            int sm = atoi(v);
+            if (sm == 0 || sm == 15 || sm == 30 || sm == 60) g_settings.sleep_timer_min = sm;
+        } else if (strcmp(k, "boot_count") == 0) {
+            g_settings.boot_count = atoi(v);
         } else if (strcmp(k, "mix_mode") == 0) {
             int m = atoi(v);
             if (m >= 0 && m <= 3) g_settings.mix_mode = m;
@@ -82,6 +96,10 @@ int settings_save(const char *path) {
                 g_settings.eq_profiles[p][6]);
     }
     fprintf(fp, "tape_fx_enabled=%d\n", g_settings.tape_fx_enabled);
+    fprintf(fp, "lufs_enabled=%d\n", g_settings.lufs_enabled);
+    fprintf(fp, "bg_style=%d\n", g_settings.bg_style);
+    fprintf(fp, "sleep_timer_min=%d\n", g_settings.sleep_timer_min);
+    fprintf(fp, "boot_count=%d\n", g_settings.boot_count);
     fprintf(fp, "mix_mode=%d\n", g_settings.mix_mode);
     fprintf(fp, "master_volume=%d\n", g_settings.master_volume);
 
@@ -316,4 +334,123 @@ int qa_finalize_if_ready(QualityAnalyzer *qa, TrackMeta *t) {
            t->title, t->quality_verdict, real_bits, cutoff_hz);
     fflush(stdout);
     return 1;
+}
+
+/* =========================================================================
+ * Full-Track ITU-R BS.1770 / EBU R128 K-Weighted LUFS & Peak Meter
+ * ========================================================================= */
+static void calc_high_shelf(BiquadFilter *f, float fs, float fc, float gain_db, float Q) {
+    if (fc >= fs * 0.45f) fc = fs * 0.45f;
+    double A = pow(10.0, (double)gain_db / 40.0);
+    double w0 = 2.0 * M_PI * (double)fc / (double)fs;
+    double cos_w0 = cos(w0);
+    double sin_w0 = sin(w0);
+    double alpha = sin_w0 / (2.0 * (double)Q);
+    double two_sqrtA_alpha = 2.0 * sqrt(A) * alpha;
+
+    double b0 = A * ((A + 1.0) + (A - 1.0) * cos_w0 + two_sqrtA_alpha);
+    double b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cos_w0);
+    double b2 = A * ((A + 1.0) + (A - 1.0) * cos_w0 - two_sqrtA_alpha);
+    double a0 = (A + 1.0) - (A - 1.0) * cos_w0 + two_sqrtA_alpha;
+    double a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cos_w0);
+    double a2 = (A + 1.0) - (A - 1.0) * cos_w0 - two_sqrtA_alpha;
+
+    f->b0 = (float)(b0 / a0);
+    f->b1 = (float)(b1 / a0);
+    f->b2 = (float)(b2 / a0);
+    f->a1 = (float)(a1 / a0);
+    f->a2 = (float)(a2 / a0);
+}
+
+static void calc_high_pass(BiquadFilter *f, float fs, float fc, float Q) {
+    double w0 = 2.0 * M_PI * (double)fc / (double)fs;
+    double cos_w0 = cos(w0);
+    double alpha = sin(w0) / (2.0 * (double)Q);
+
+    double b0 = (1.0 + cos_w0) * 0.5;
+    double b1 = -(1.0 + cos_w0);
+    double b2 = (1.0 + cos_w0) * 0.5;
+    double a0 = 1.0 + alpha;
+    double a1 = -2.0 * cos_w0;
+    double a2 = 1.0 - alpha;
+
+    f->b0 = (float)(b0 / a0);
+    f->b1 = (float)(b1 / a0);
+    f->b2 = (float)(b2 / a0);
+    f->a1 = (float)(a1 / a0);
+    f->a2 = (float)(a2 / a0);
+}
+
+void lufs_init(LufsMeter *lm, uint32_t sample_rate, int already_checked) {
+    memset(lm, 0, sizeof(*lm));
+    lm->sample_rate = sample_rate ? sample_rate : 44100;
+    lm->enabled = (!already_checked);
+    lm->block_target = (uint64_t)(lm->sample_rate * 4ULL) / 10ULL; /* 400 ms */
+    if (lm->block_target < 1024) lm->block_target = 1024;
+    calc_high_shelf(&lm->shelf, (float)lm->sample_rate, 1681.97f, 4.0f, 0.7071f);
+    calc_high_pass(&lm->highpass, (float)lm->sample_rate, 38.14f, 0.5003f);
+}
+
+static inline float biquad_step_l(BiquadFilter *f, float x) {
+    float y = f->b0 * x + f->b1 * f->x1L + f->b2 * f->x2L - f->a1 * f->y1L - f->a2 * f->y2L;
+    f->x2L = f->x1L; f->x1L = x; f->y2L = f->y1L; f->y1L = y;
+    return y;
+}
+
+static inline float biquad_step_r(BiquadFilter *f, float x) {
+    float y = f->b0 * x + f->b1 * f->x1R + f->b2 * f->x2R - f->a1 * f->y1R - f->a2 * f->y2R;
+    f->x2R = f->x1R; f->x1R = x; f->y2R = f->y1R; f->y1R = y;
+    return y;
+}
+
+void lufs_feed_frames(LufsMeter *lm, const int16_t *stereo_s16, int frames) {
+    if (!lm->enabled || frames <= 0) return;
+    const float inv = 1.0f / 32768.0f;
+    for (int i = 0; i < frames; i++) {
+        float l = (float)stereo_s16[i * 2] * inv;
+        float r = (float)stereo_s16[i * 2 + 1] * inv;
+        float al = fabsf(l), ar = fabsf(r);
+        if (al > lm->max_abs) lm->max_abs = al;
+        if (ar > lm->max_abs) lm->max_abs = ar;
+
+        float kl = biquad_step_l(&lm->highpass, biquad_step_l(&lm->shelf, l));
+        float kr = biquad_step_r(&lm->highpass, biquad_step_r(&lm->shelf, r));
+        lm->block_sum += (double)kl * (double)kl + (double)kr * (double)kr;
+        lm->block_frames++;
+
+        if (lm->block_frames >= lm->block_target) {
+            double ms = lm->block_sum / (double)lm->block_frames;
+            /* Absolute gate: -70 LUFS -> ms > 10^((-70 + 0.691)/10) ~= 1.17e-7 */
+            if (ms > 1.2e-7) {
+                lm->total_energy += ms;
+                lm->gated_blocks++;
+            }
+            lm->block_sum = 0.0;
+            lm->block_frames = 0;
+        }
+    }
+}
+
+int lufs_finalize(const LufsMeter *lm, float *out_lufs, float *out_peak_db) {
+    if (!lm->enabled || lm->gated_blocks < 3) return 0;
+    double mean_e = lm->total_energy / (double)lm->gated_blocks;
+    if (mean_e < 1e-9) return 0;
+    float lufs = (float)(-0.691 + 10.0 * log10(mean_e));
+    if (lufs < -45.0f) lufs = -45.0f;
+    if (lufs > 0.0f) lufs = 0.0f;
+    float peak = (lm->max_abs > 1e-6f) ? (20.0f * log10f(lm->max_abs)) : -60.0f;
+    if (peak > 0.0f) peak = 0.0f;
+    *out_lufs = lufs;
+    *out_peak_db = peak;
+    return 1;
+}
+
+float lufs_compute_linear_gain(float lufs_integrated, float peak_db) {
+    /* Target -14.0 LUFS, pure linear gain capped strictly by peak headroom (NO limiter!) */
+    float gain_db = -14.0f - lufs_integrated;
+    float max_safe_db = -0.1f - peak_db;
+    if (gain_db > max_safe_db) gain_db = max_safe_db;
+    if (gain_db > 12.0f) gain_db = 12.0f;
+    if (gain_db < -18.0f) gain_db = -18.0f;
+    return powf(10.0f, gain_db / 20.0f);
 }

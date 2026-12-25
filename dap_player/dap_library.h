@@ -33,8 +33,13 @@ typedef struct {
     char     quality_verdict[48];
     int      quality_bits_real;
     int      quality_cutoff_hz;
+    int      lufs_checked;
+    float    lufs_integrated;
+    float    peak_db;
     int      sidecar_loaded;
 } TrackMeta;
+
+extern int g_txt_writes;
 
 typedef struct {
     char name[96];

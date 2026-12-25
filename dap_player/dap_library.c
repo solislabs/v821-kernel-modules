@@ -16,6 +16,7 @@ TrackMeta g_tracks[MAX_TRACKS];
 int       g_track_count = 0;
 AlbumInfo g_albums[MAX_ALBUMS];
 int       g_album_count = 0;
+int       g_txt_writes = 0;
 
 static pthread_mutex_t *g_lock = NULL;
 static int *g_cur_idx_ptr = NULL;
@@ -130,6 +131,9 @@ int sidecar_load(TrackMeta *t) {
         else if (strcmp(k, "quality_verdict") == 0 && v[0]) snprintf(t->quality_verdict, sizeof(t->quality_verdict), "%s", v);
         else if (strcmp(k, "quality_bits_real") == 0) t->quality_bits_real = atoi(v);
         else if (strcmp(k, "quality_cutoff_hz") == 0) t->quality_cutoff_hz = atoi(v);
+        else if (strcmp(k, "lufs_checked") == 0) t->lufs_checked = atoi(v);
+        else if (strcmp(k, "lufs_integrated") == 0) t->lufs_integrated = (float)atof(v);
+        else if (strcmp(k, "peak_db") == 0) t->peak_db = (float)atof(v);
     }
     fclose(fp);
     t->sidecar_loaded = 1;
@@ -164,10 +168,14 @@ int sidecar_save(const TrackMeta *t) {
     fprintf(fp, "quality_verdict=%s\n", t->quality_verdict);
     fprintf(fp, "quality_bits_real=%d\n", t->quality_bits_real);
     fprintf(fp, "quality_cutoff_hz=%d\n", t->quality_cutoff_hz);
+    fprintf(fp, "lufs_checked=%d\n", t->lufs_checked);
+    fprintf(fp, "lufs_integrated=%.2f\n", t->lufs_integrated);
+    fprintf(fp, "peak_db=%.2f\n", t->peak_db);
 
     fflush(fp);
     fsync(fileno(fp));
     fclose(fp);
+    g_txt_writes++;
     return rename(tmp_path, txt_path);
 }
 
