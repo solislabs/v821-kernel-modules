@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <math.h>
 
 #define DR_FLAC_IMPLEMENTATION
@@ -71,6 +72,20 @@ typedef struct {
     int recent_artist_pos;
     char current_screen[24];
     int menu_cursor;
+    int nav_dir;              /* -1=up, 0=none, +1=down */
+    int scrub_dir;            /* -1=rew, 0=off, +1=ff */
+    int eq_band;              /* 0..6 */
+    int eq_edit_track;        /* 0=Master Profile, 1=Track EQ */
+    int lib_tab;              /* 0=All, 1=Albums, 2=Artists */
+    int lib_cursor;
+    char files_dir[MAX_PATH];
+    int file_cursor;
+    int popup_mode;           /* 0=none, 1=file_menu, 2=dir_menu, 3=confirm_del */
+    int popup_cursor;
+    char popup_target[MAX_PATH];
+    int popup_is_dir;
+    time_t sleep_deadline;
+    uint32_t ui_seq;
     int seek_requested;
     int seek_is_relative;
     int64_t seek_arg_frames;
@@ -81,6 +96,235 @@ typedef struct {
 static PlayerContext ctx;
 static char g_music_root[MAX_PATH] = "/mnt/exUDISK/Music";
 static uint32_t g_rng_state = 0x12345678u;
+static char g_usb_health[64] = "USB: scanning...";
+static int g_trash_count = 0;
+
+/* File Browser entry list */
+#define MAX_DIR_ENTRIES 256
+typedef struct {
+    char name[96];
+    char full_path[MAX_PATH];
+    int  is_dir;
+} DirEntry;
+static DirEntry g_dir_entries[MAX_DIR_ENTRIES];
+static int g_dir_count = 0;
+
+/* Artist unique list for Library tab 2 */
+#define MAX_ARTISTS 256
+typedef struct {
+    char name[96];
+    int  first_track_idx;
+    int  track_count;
+} ArtistInfo;
+static ArtistInfo g_artists[MAX_ARTISTS];
+static int g_artist_count = 0;
+
+static const char *SCREEN_LIST[10] = {
+    "settings", "library", "equalizer", "stats", "player",
+    "playlists", "mixes", "queue", "favorites", "files"
+};
+
+static int find_screen_index(const char *s) {
+    for (int i = 0; i < 10; i++) {
+        if (strcmp(SCREEN_LIST[i], s) == 0) return i;
+    }
+    return 4; /* player */
+}
+
+static void rm_rf_path(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL) {
+                if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+                char sub[MAX_PATH];
+                snprintf(sub, sizeof(sub), "%s/%s", path, e->d_name);
+                rm_rf_path(sub);
+            }
+            closedir(d);
+        }
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
+}
+
+static void delete_txt_in_dir(const char *dir_path) {
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char sub[MAX_PATH];
+        snprintf(sub, sizeof(sub), "%s/%s", dir_path, e->d_name);
+        struct stat st;
+        if (stat(sub, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            delete_txt_in_dir(sub);
+        } else {
+            const char *ext = strrchr(e->d_name, '.');
+            if (ext && strcasecmp(ext, ".txt") == 0) {
+                unlink(sub);
+            }
+        }
+    }
+    closedir(d);
+}
+
+static void trash_count_refresh(void) {
+    char tdir[MAX_PATH];
+    snprintf(tdir, sizeof(tdir), "%s/.Trash", g_music_root);
+    DIR *d = opendir(tdir);
+    int cnt = 0;
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (e->d_name[0] == '.') continue;
+            cnt++;
+        }
+        closedir(d);
+    }
+    g_trash_count = cnt;
+}
+
+static void trash_purge_old(int force_all) {
+    char tdir[MAX_PATH];
+    snprintf(tdir, sizeof(tdir), "%s/.Trash", g_music_root);
+    DIR *d = opendir(tdir);
+    if (!d) { g_trash_count = 0; return; }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        int do_del = force_all;
+        if (!do_del && e->d_name[0] == 'b') {
+            int del_boot = atoi(e->d_name + 1);
+            if (g_settings.boot_count - del_boot >= 4) do_del = 1;
+        }
+        if (do_del) {
+            char sub[MAX_PATH];
+            snprintf(sub, sizeof(sub), "%s/%s", tdir, e->d_name);
+            rm_rf_path(sub);
+        }
+    }
+    closedir(d);
+    trash_count_refresh();
+}
+
+static void trash_move_item(const char *path, int is_dir) {
+    char tdir[MAX_PATH];
+    snprintf(tdir, sizeof(tdir), "%s/.Trash", g_music_root);
+    mkdir(tdir, 0777);
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    char dst[MAX_PATH];
+    snprintf(dst, sizeof(dst), "%s/b%d_%s", tdir, g_settings.boot_count, base);
+    if (rename(path, dst) == 0 && !is_dir) {
+        char txt_src[MAX_PATH], txt_dst[MAX_PATH];
+        sidecar_path_for(path, txt_src, sizeof(txt_src));
+        sidecar_path_for(dst, txt_dst, sizeof(txt_dst));
+        rename(txt_src, txt_dst);
+    }
+    trash_count_refresh();
+}
+
+static void usb_health_refresh(void) {
+    struct statvfs sv;
+    int free_gb = 0, tot_gb = 0;
+    if (statvfs("/mnt/exUDISK", &sv) == 0 && sv.f_blocks > 0) {
+        uint64_t tot = (uint64_t)sv.f_blocks * (uint64_t)sv.f_frsize;
+        uint64_t fr  = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+        tot_gb = (int)(tot / (1024ULL * 1024ULL * 1024ULL));
+        free_gb = (int)(fr / (1024ULL * 1024ULL * 1024ULL));
+    }
+    int is_ro = 0;
+    FILE *mf = fopen("/proc/mounts", "r");
+    if (mf) {
+        char line[256];
+        while (fgets(line, sizeof(line), mf)) {
+            if (strstr(line, "/mnt/exUDISK") && (strstr(line, " ro,") || strstr(line, ",ro,") || strstr(line, ",ro "))) {
+                is_ro = 1;
+            }
+        }
+        fclose(mf);
+    }
+    int io_err = 0;
+    FILE *df = popen("dmesg 2>/dev/null | grep -ciE 'I/O error|FAT-fs.*error|Buffer I/O'", "r");
+    if (df) {
+        char buf[32] = {0};
+        if (fgets(buf, sizeof(buf), df)) io_err = atoi(buf);
+        pclose(df);
+    }
+    const char *st = (is_ro || io_err > 0) ? "WARN" : "OK";
+    snprintf(g_usb_health, sizeof(g_usb_health), "USB %s: %d/%dGB | %d err | %dw",
+             st, free_gb, tot_gb, io_err, g_txt_writes);
+}
+
+static int cmp_dir_entry(const void *a, const void *b) {
+    const DirEntry *da = (const DirEntry *)a;
+    const DirEntry *db = (const DirEntry *)b;
+    if (da->is_dir != db->is_dir) return db->is_dir - da->is_dir;
+    return strcasecmp(da->name, db->name);
+}
+
+static int is_audio_ext(const char *name) {
+    const char *ext = strrchr(name, '.');
+    if (!ext) return 0;
+    return (strcasecmp(ext, ".flac") == 0 || strcasecmp(ext, ".wav") == 0 || strcasecmp(ext, ".mp3") == 0);
+}
+
+static void files_load_dir_locked(const char *dir_path) {
+    snprintf(ctx.files_dir, sizeof(ctx.files_dir), "%s", dir_path);
+    g_dir_count = 0;
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL && g_dir_count < MAX_DIR_ENTRIES) {
+        if (e->d_name[0] == '.') continue;
+        char full[MAX_PATH];
+        snprintf(full, sizeof(full), "%s/%s", dir_path, e->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        int is_d = S_ISDIR(st.st_mode) ? 1 : 0;
+        if (!is_d && !is_audio_ext(e->d_name)) continue;
+        snprintf(g_dir_entries[g_dir_count].name, sizeof(g_dir_entries[g_dir_count].name), "%s", e->d_name);
+        snprintf(g_dir_entries[g_dir_count].full_path, sizeof(g_dir_entries[g_dir_count].full_path), "%s", full);
+        g_dir_entries[g_dir_count].is_dir = is_d;
+        g_dir_count++;
+    }
+    closedir(d);
+    if (g_dir_count > 1) qsort(g_dir_entries, (size_t)g_dir_count, sizeof(DirEntry), cmp_dir_entry);
+    if (ctx.file_cursor >= g_dir_count) ctx.file_cursor = (g_dir_count > 0) ? g_dir_count - 1 : 0;
+    if (ctx.file_cursor < 0) ctx.file_cursor = 0;
+}
+
+static void rebuild_artists_locked(void) {
+    g_artist_count = 0;
+    for (int i = 0; i < g_track_count; i++) {
+        const char *art = g_tracks[i].artist[0] ? g_tracks[i].artist : "Unknown";
+        int found = -1;
+        for (int j = 0; j < g_artist_count; j++) {
+            if (strcasecmp(g_artists[j].name, art) == 0) { found = j; break; }
+        }
+        if (found >= 0) {
+            g_artists[found].track_count++;
+        } else if (g_artist_count < MAX_ARTISTS) {
+            snprintf(g_artists[g_artist_count].name, sizeof(g_artists[g_artist_count].name), "%s", art);
+            g_artists[g_artist_count].first_track_idx = i;
+            g_artists[g_artist_count].track_count = 1;
+            g_artist_count++;
+        }
+    }
+}
+
+static int find_track_by_path_locked(const char *path) {
+    for (int i = 0; i < g_track_count; i++) {
+        if (strcmp(g_tracks[i].path, path) == 0) return i;
+    }
+    return -1;
+}
 
 static void rng_init(void) {
     int fd = open("/dev/urandom", O_RDONLY);
@@ -310,6 +554,7 @@ void *audio_playback_thread(void *arg) {
     static int16_t dac_buffer[BUFFER_FRAMES * DAC_CHANNELS];
     Equalizer7 eq;
     QualityAnalyzer qa;
+    LufsMeter lm;
     eq_init(&eq);
 
     while (1) {
@@ -327,10 +572,18 @@ void *audio_playback_thread(void *arg) {
         }
         record_recent_artist_locked(playing_idx);
         int qa_already = g_tracks[playing_idx].quality_checked;
+        int lufs_already = g_tracks[playing_idx].lufs_checked;
+        int start_in_scrub = ctx.scrub_dir;
         ctx.tape_stop_requested = 0;
         ctx.tape_action = ACTION_NONE;
-        ctx.spin_up_active = g_settings.tape_fx_enabled ? 1 : 0;
-        ctx.tape_speed = g_settings.tape_fx_enabled ? 0.15 : 1.0;
+        if (start_in_scrub != 0) {
+            /* Keep continuous scrub speed across track boundaries — NO Tape-Stop/Spin-Up conflict! */
+            ctx.spin_up_active = 0;
+            if (ctx.tape_speed < 1.0) ctx.tape_speed = 1.0;
+        } else {
+            ctx.spin_up_active = g_settings.tape_fx_enabled ? 1 : 0;
+            ctx.tape_speed = g_settings.tape_fx_enabled ? 0.15 : 1.0;
+        }
         ctx.eq_dirty = 1;
         pthread_mutex_unlock(&ctx.lock);
 
@@ -396,12 +649,26 @@ void *audio_playback_thread(void *arg) {
         }
 
         qa_init(&qa, srate, container_bits, qa_already);
+        lufs_init(&lm, srate, lufs_already);
+        uint64_t played_1x_frames = 0;
+        int lufs_saved = 0;
+        float fade_gain = 1.0f;
+        int fade_out_steps = 0;
+
+        /* If entering a new track while rewinding (scrub_dir == -1), start near the end of the track */
+        uint64_t init_pos = 0;
+        if (start_in_scrub < 0 && total_f > (uint64_t)srate * 2ULL) {
+            init_pos = total_f - (uint64_t)srate * 2ULL;
+            if (flac) drflac_seek_to_pcm_frame(flac, (drflac_uint64)init_pos);
+            else if (is_wav) drwav_seek_to_pcm_frame(&wav, (drwav_uint64)init_pos);
+            else if (is_mp3) mp3dec_ex_seek(&mp3, init_pos * (uint64_t)ch);
+        }
 
         pthread_mutex_lock(&ctx.lock);
         ctx.sample_rate = srate;
         ctx.channels = ch;
         ctx.total_frames = total_f;
-        ctx.current_pos_frames = 0;
+        ctx.current_pos_frames = init_pos;
         ctx.eq_dirty = 1;
         pthread_mutex_unlock(&ctx.lock);
 
@@ -437,11 +704,24 @@ void *audio_playback_thread(void *arg) {
             TapeAction action = ctx.tape_action;
             int target_idx = ctx.target_index;
             int spin_up = ctx.spin_up_active;
+            int scrub = ctx.scrub_dir;
             double speed = ctx.tape_speed;
             int vol = ctx.volume;
             int do_seek = ctx.seek_requested;
             int seek_rel = ctx.seek_is_relative;
             int64_t seek_arg = ctx.seek_arg_frames;
+            int lufs_on = g_settings.lufs_enabled;
+            int tr_lufs_ok = g_tracks[playing_idx].lufs_checked;
+            float tr_lufs = g_tracks[playing_idx].lufs_integrated;
+            float tr_peak = g_tracks[playing_idx].peak_db;
+            if (ctx.sleep_deadline > 0 && time(NULL) >= ctx.sleep_deadline) {
+                ctx.sleep_deadline = 0;
+                g_settings.sleep_timer_min = 0;
+                ctx.tape_action = ACTION_PAUSE;
+                ctx.tape_stop_requested = 1;
+                tape_stop = 1;
+                action = ACTION_PAUSE;
+            }
             if (do_seek) ctx.seek_requested = 0;
             if (ctx.eq_dirty) {
                 eq_configure(&eq, srate, g_settings.eq_profiles[g_settings.active_eq_profile],
@@ -453,13 +733,13 @@ void *audio_playback_thread(void *arg) {
                 commit_pending_skip_locked();
                 skip_committed_this_track = 1;
             }
-            if (!completed_marked && total_f > 0 && ctx.current_pos_frames >= (total_f * 4ULL) / 5ULL) {
+            if (!completed_marked && scrub == 0 && total_f > 0 && played_1x_frames >= (total_f * 4ULL) / 5ULL) {
                 mark_track_completed_locked(playing_idx);
                 completed_marked = 1;
             }
             pthread_mutex_unlock(&ctx.lock);
 
-            // Handle tape-scrub SEEK / SEEK_REL
+            // Handle explicit SEEK / SEEK_REL
             if (do_seek && srate > 0 && total_f > 0) {
                 int64_t nf = seek_rel ? ((int64_t)ctx.current_pos_frames + seek_arg) : seek_arg;
                 if (nf < 0) nf = 0;
@@ -471,18 +751,54 @@ void *audio_playback_thread(void *arg) {
                 frac_pos = 0.0;
                 pthread_mutex_lock(&ctx.lock);
                 ctx.current_pos_frames = (uint64_t)nf;
-                if (g_settings.tape_fx_enabled) {
-                    ctx.tape_speed = 0.35;
-                    ctx.spin_up_active = 1;
-                    speed = 0.35;
-                    spin_up = 1;
-                }
                 pthread_mutex_unlock(&ctx.lock);
                 esp32_link_force_push();
             }
 
+            // Smooth 4x Tape Scrub (FF / REW) & Deceleration (ZERO conflict with Tape-Stop!)
+            if (scrub != 0) {
+                spin_up = 0;
+                tape_stop = 0;
+                fade_gain = 1.0f;
+                speed += 0.07;
+                if (speed > 4.0) speed = 4.0;
+                pthread_mutex_lock(&ctx.lock);
+                ctx.tape_speed = speed;
+                ctx.spin_up_active = 0;
+                ctx.tape_stop_requested = 0;
+                pthread_mutex_unlock(&ctx.lock);
+
+                if (scrub < 0 && srate > 0 && total_f > 0) {
+                    int64_t step_back = (int64_t)((double)BUFFER_FRAMES * ((double)srate / (double)DAC_RATE) * speed * 1.45);
+                    if (step_back < 1024) step_back = 1024;
+                    int64_t nf = (int64_t)ctx.current_pos_frames - step_back;
+                    if (nf <= 0) {
+                        pthread_mutex_lock(&ctx.lock);
+                        ctx.current_index = get_prev_index();
+                        ctx.tape_speed = speed; /* preserve 4x across prev track */
+                        pthread_mutex_unlock(&ctx.lock);
+                        playing = 0;
+                        break;
+                    }
+                    if (flac) drflac_seek_to_pcm_frame(flac, (drflac_uint64)nf);
+                    else if (is_wav) drwav_seek_to_pcm_frame(&wav, (drwav_uint64)nf);
+                    else if (is_mp3) mp3dec_ex_seek(&mp3, (uint64_t)nf * (uint64_t)ch);
+                    fifo_count = 0;
+                    frac_pos = 0.0;
+                    pthread_mutex_lock(&ctx.lock);
+                    ctx.current_pos_frames = (uint64_t)nf;
+                    pthread_mutex_unlock(&ctx.lock);
+                }
+            } else if (speed > 1.0 && !tape_stop) {
+                /* Smooth deceleration after releasing scrub button: 4.0x -> 1.0x */
+                speed -= 0.09;
+                if (speed < 1.0) speed = 1.0;
+                pthread_mutex_lock(&ctx.lock);
+                ctx.tape_speed = speed;
+                pthread_mutex_unlock(&ctx.lock);
+            }
             // Spin-up logic (0.15 -> 1.0)
-            if (spin_up) {
+            else if (spin_up) {
                 speed = g_settings.tape_fx_enabled ? (speed + 0.05) : 1.0;
                 if (speed >= 1.0) {
                     speed = 1.0;
@@ -493,14 +809,37 @@ void *audio_playback_thread(void *arg) {
                 ctx.spin_up_active = spin_up;
                 pthread_mutex_unlock(&ctx.lock);
             }
-            // Tape-stop logic (1.0 -> 0.0)
+            // Tape-stop OR Soft 40ms Fade-Out (when Tape FX is OFF)
             else if (tape_stop) {
-                speed = g_settings.tape_fx_enabled ? (speed - 0.05) : 0.0;
-                if (speed <= 0.05) {
-                    speed = 0.0;
+                int finish_stop = 0;
+                if (g_settings.tape_fx_enabled) {
+                    speed -= 0.05;
+                    if (speed <= 0.05) { speed = 0.0; finish_stop = 1; }
+                } else {
+                    /* Soft 40ms fade-out (2 buffers @ 21ms) to eliminate DAC clicks */
+                    fade_out_steps++;
+                    fade_gain = (fade_out_steps == 1) ? 0.45f : 0.0f;
+                    if (fade_out_steps >= 2) { finish_stop = 1; }
+                }
+                if (finish_stop) {
+                    fade_out_steps = 0;
+                    fade_gain = 1.0f;
+                    /* Save LUFS only if >= 60% of track was played normally */
+                    if (!lufs_saved && lm.enabled && total_f > 0 && played_1x_frames >= (total_f * 6ULL) / 10ULL) {
+                        float lv = -14.0f, pk = -1.0f;
+                        if (lufs_finalize(&lm, &lv, &pk)) {
+                            pthread_mutex_lock(&ctx.lock);
+                            g_tracks[playing_idx].lufs_checked = 1;
+                            g_tracks[playing_idx].lufs_integrated = lv;
+                            g_tracks[playing_idx].peak_db = pk;
+                            sidecar_save(&g_tracks[playing_idx]);
+                            pthread_mutex_unlock(&ctx.lock);
+                            lufs_saved = 1;
+                        }
+                    }
                     pthread_mutex_lock(&ctx.lock);
                     ctx.tape_stop_requested = 0;
-                    ctx.tape_speed = 0.0;
+                    ctx.tape_speed = g_settings.tape_fx_enabled ? 0.0 : 1.0;
                     if (action == ACTION_PAUSE) {
                         ctx.state = STATE_PAUSED;
                         ctx.tape_action = ACTION_NONE;
@@ -608,16 +947,32 @@ void *audio_playback_thread(void *arg) {
                             actually_read = (int)(mp3dec_ex_read(&mp3, fifo_buf + fifo_count * DAC_CHANNELS, to_read * ch) / ch);
                         }
                     }
-                    if (actually_read > 0 && qa.enabled) {
-                        qa_feed_frames(&qa, fifo_buf + fifo_count * DAC_CHANNELS, actually_read, raw_lsb_mask);
-                        if (qa_finalize_if_ready(&qa, &g_tracks[playing_idx])) {
-                            /* Quality saved to .txt */
+                    if (actually_read > 0 && scrub == 0) {
+                        played_1x_frames += (uint64_t)actually_read;
+                        if (qa.enabled) {
+                            qa_feed_frames(&qa, fifo_buf + fifo_count * DAC_CHANNELS, actually_read, raw_lsb_mask);
+                            qa_finalize_if_ready(&qa, &g_tracks[playing_idx]);
+                        }
+                        if (lm.enabled) {
+                            lufs_feed_frames(&lm, fifo_buf + fifo_count * DAC_CHANNELS, actually_read);
                         }
                     }
                     fifo_count += actually_read;
                     if (actually_read == 0 && fifo_count <= 2) {
+                        if (!lufs_saved && lm.enabled && total_f > 0 && played_1x_frames >= (total_f * 6ULL) / 10ULL) {
+                            float lv = -14.0f, pk = -1.0f;
+                            if (lufs_finalize(&lm, &lv, &pk)) {
+                                pthread_mutex_lock(&ctx.lock);
+                                g_tracks[playing_idx].lufs_checked = 1;
+                                g_tracks[playing_idx].lufs_integrated = lv;
+                                g_tracks[playing_idx].peak_db = pk;
+                                sidecar_save(&g_tracks[playing_idx]);
+                                pthread_mutex_unlock(&ctx.lock);
+                                lufs_saved = 1;
+                            }
+                        }
                         pthread_mutex_lock(&ctx.lock);
-                        if (!completed_marked) {
+                        if (!completed_marked && scrub == 0 && total_f > 0 && played_1x_frames >= (total_f * 6ULL) / 10ULL) {
                             mark_track_completed_locked(playing_idx);
                             completed_marked = 1;
                         }
@@ -629,7 +984,9 @@ void *audio_playback_thread(void *arg) {
                 }
             }
 
-            float vol_factor = ((float)vol / 100.0f) * (float)(speed * speed);
+            float lufs_gain = (lufs_on && tr_lufs_ok) ? lufs_compute_linear_gain(tr_lufs, tr_peak) : 1.0f;
+            float spd_gain = (speed < 1.0) ? (float)(speed * speed) : ((speed > 1.05) ? 0.85f : 1.0f);
+            float vol_factor = ((float)vol / 100.0f) * spd_gain * fade_gain * lufs_gain;
             for (int j = 0; j < BUFFER_FRAMES; j++) {
                 int idx0 = (int)frac_pos;
                 int idx1 = idx0 + 1;
@@ -681,6 +1038,314 @@ void *audio_playback_thread(void *arg) {
 
     if (pcm) pcm_close(pcm);
     return NULL;
+}
+
+static void adjust_setting_locked(int idx, int dir) {
+    if (idx == 0) {
+        g_settings.tape_fx_enabled = !g_settings.tape_fx_enabled;
+    } else if (idx == 1) {
+        g_settings.lufs_enabled = !g_settings.lufs_enabled;
+    } else if (idx == 2) {
+        g_settings.bg_style = (g_settings.bg_style + (dir >= 0 ? 1 : 3)) % 4;
+    } else if (idx == 3) {
+        const int opts[4] = { 0, 15, 30, 60 };
+        int cur = 0;
+        for (int i = 0; i < 4; i++) if (opts[i] == g_settings.sleep_timer_min) cur = i;
+        cur = (cur + (dir >= 0 ? 1 : 3)) % 4;
+        g_settings.sleep_timer_min = opts[cur];
+        ctx.sleep_deadline = (opts[cur] > 0) ? (time(NULL) + opts[cur] * 60) : 0;
+    } else if (idx == 4) {
+        trash_purge_old(1);
+    }
+    settings_save(SETTINGS_PATH);
+}
+
+static void handle_physical_cmd_locked(const char *cmd) {
+    const char *scr = ctx.current_screen[0] ? ctx.current_screen : "player";
+
+    if (strncmp(cmd, "SCRUB_START ", 12) == 0) {
+        int dir = atoi(cmd + 12);
+        ctx.scrub_dir = (dir > 0) ? 1 : (dir < 0 ? -1 : 0);
+        if (ctx.scrub_dir != 0 && ctx.state != STATE_PLAYING && g_track_count > 0) {
+            ctx.state = STATE_PLAYING;
+            if (ctx.current_index < 0) ctx.current_index = 0;
+            ctx.tape_speed = 1.0;
+            ctx.spin_up_active = 0;
+            pthread_cond_signal(&ctx.cond);
+        }
+        ctx.ui_seq++;
+        return;
+    }
+    if (strncmp(cmd, "SCRUB_STOP", 10) == 0) {
+        ctx.scrub_dir = 0;
+        ctx.ui_seq++;
+        return;
+    }
+
+    if (strcmp(cmd, "BTN_UP") == 0) {
+        if (ctx.popup_mode != 0) { ctx.popup_mode = 0; ctx.ui_seq++; return; }
+        int si = find_screen_index(scr);
+        if (si > 0) {
+            snprintf(ctx.current_screen, sizeof(ctx.current_screen), "%s", SCREEN_LIST[si - 1]);
+            ctx.nav_dir = -1;
+            if (strcmp(ctx.current_screen, "files") == 0 && g_dir_count == 0) files_load_dir_locked(g_music_root);
+            if (strcmp(ctx.current_screen, "library") == 0) rebuild_artists_locked();
+            if (strcmp(ctx.current_screen, "stats") == 0) usb_health_refresh();
+            ctx.ui_seq++;
+        }
+        return;
+    }
+    if (strcmp(cmd, "BTN_DOWN") == 0) {
+        if (ctx.popup_mode != 0) { ctx.popup_mode = 0; ctx.ui_seq++; return; }
+        int si = find_screen_index(scr);
+        if (si < 9) {
+            snprintf(ctx.current_screen, sizeof(ctx.current_screen), "%s", SCREEN_LIST[si + 1]);
+            ctx.nav_dir = 1;
+            if (strcmp(ctx.current_screen, "files") == 0 && g_dir_count == 0) files_load_dir_locked(g_music_root);
+            if (strcmp(ctx.current_screen, "library") == 0) rebuild_artists_locked();
+            if (strcmp(ctx.current_screen, "stats") == 0) usb_health_refresh();
+            ctx.ui_seq++;
+        }
+        return;
+    }
+
+    if (strncmp(cmd, "ENC_DELTA ", 10) == 0 || strncmp(cmd, "ENCODER ", 8) == 0) {
+        int delta = atoi(cmd + (cmd[0] == 'E' && cmd[3] == '_' ? 10 : 8));
+        if (delta == 0) return;
+        ctx.nav_dir = 0;
+        if (strcmp(scr, "player") == 0) {
+            int v = ctx.volume + delta;
+            if (v < 0) v = 0; if (v > 40) v = 40;
+            ctx.volume = v;
+            g_settings.master_volume = v;
+            settings_save(SETTINGS_PATH);
+        } else if (strcmp(scr, "settings") == 0) {
+            int c = ctx.menu_cursor + delta;
+            if (c < 0) c = 0; if (c > 5) c = 5;
+            ctx.menu_cursor = c;
+        } else if (strcmp(scr, "equalizer") == 0) {
+            int b = ctx.eq_band;
+            if (b < 0) b = 0; if (b >= EQ_BANDS) b = EQ_BANDS - 1;
+            if (ctx.eq_edit_track && ctx.current_index >= 0 && ctx.current_index < g_track_count) {
+                TrackMeta *t = &g_tracks[ctx.current_index];
+                if (!t->sidecar_loaded) sidecar_load(t);
+                t->eq_custom = 1;
+                t->eq_bands[b] += (float)delta * 0.5f;
+                if (t->eq_bands[b] > 12.0f) t->eq_bands[b] = 12.0f;
+                if (t->eq_bands[b] < -12.0f) t->eq_bands[b] = -12.0f;
+                sidecar_save(t);
+            } else {
+                int p = g_settings.active_eq_profile;
+                if (p < 0 || p > 2) p = 0;
+                g_settings.eq_profiles[p][b] += (float)delta * 0.5f;
+                if (g_settings.eq_profiles[p][b] > 12.0f) g_settings.eq_profiles[p][b] = 12.0f;
+                if (g_settings.eq_profiles[p][b] < -12.0f) g_settings.eq_profiles[p][b] = -12.0f;
+                settings_save(SETTINGS_PATH);
+            }
+            ctx.eq_dirty = 1;
+        } else if (strcmp(scr, "library") == 0) {
+            int max_n = (ctx.lib_tab == 0) ? g_track_count : (ctx.lib_tab == 1 ? g_album_count : g_artist_count);
+            if (max_n > 0) {
+                int c = ctx.lib_cursor + delta;
+                if (c < 0) c = 0; if (c >= max_n) c = max_n - 1;
+                ctx.lib_cursor = c;
+            }
+        } else if (strcmp(scr, "files") == 0) {
+            if (ctx.popup_mode == 1) {
+                int c = ctx.popup_cursor + delta;
+                if (c < 0) c = 0; if (c > 4) c = 4;
+                ctx.popup_cursor = c;
+            } else if (ctx.popup_mode == 2) {
+                int c = ctx.popup_cursor + delta;
+                if (c < 0) c = 0; if (c > 3) c = 3;
+                ctx.popup_cursor = c;
+            } else if (ctx.popup_mode == 3) {
+                ctx.popup_cursor = (delta > 0) ? 1 : 0;
+            } else if (g_dir_count > 0) {
+                int c = ctx.file_cursor + delta;
+                if (c < 0) c = 0; if (c >= g_dir_count) c = g_dir_count - 1;
+                ctx.file_cursor = c;
+            }
+        }
+        ctx.ui_seq++;
+        return;
+    }
+
+    if (strcmp(cmd, "BTN_LEFT") == 0 || strcmp(cmd, "BTN_RIGHT") == 0) {
+        int dir = (strcmp(cmd, "BTN_RIGHT") == 0) ? 1 : -1;
+        ctx.nav_dir = 0;
+        if (strcmp(scr, "player") == 0) {
+            ctx.tape_action = (dir > 0) ? ACTION_NEXT : ACTION_PREV;
+            ctx.tape_stop_requested = 1;
+            pthread_cond_signal(&ctx.cond);
+        } else if (strcmp(scr, "settings") == 0) {
+            adjust_setting_locked(ctx.menu_cursor, dir);
+        } else if (strcmp(scr, "equalizer") == 0) {
+            ctx.eq_band = (ctx.eq_band + dir + EQ_BANDS) % EQ_BANDS;
+        } else if (strcmp(scr, "library") == 0) {
+            ctx.lib_tab = (ctx.lib_tab + dir + 3) % 3;
+            ctx.lib_cursor = 0;
+            if (ctx.lib_tab == 2) rebuild_artists_locked();
+        } else if (strcmp(scr, "files") == 0) {
+            if (ctx.popup_mode != 0) {
+                if (dir < 0) ctx.popup_mode = 0;
+                else if (ctx.popup_mode == 3) ctx.popup_cursor = 1;
+            } else if (dir > 0) {
+                if (ctx.file_cursor >= 0 && ctx.file_cursor < g_dir_count && g_dir_entries[ctx.file_cursor].is_dir) {
+                    char next_dir[MAX_PATH];
+                    snprintf(next_dir, sizeof(next_dir), "%s", g_dir_entries[ctx.file_cursor].full_path);
+                    ctx.file_cursor = 0;
+                    files_load_dir_locked(next_dir);
+                }
+            } else {
+                if (strcmp(ctx.files_dir, g_music_root) != 0) {
+                    char *sl = strrchr(ctx.files_dir, '/');
+                    if (sl && sl > ctx.files_dir) {
+                        *sl = '\0';
+                        if (strlen(ctx.files_dir) < strlen(g_music_root)) {
+                            snprintf(ctx.files_dir, sizeof(ctx.files_dir), "%s", g_music_root);
+                        }
+                        ctx.file_cursor = 0;
+                        files_load_dir_locked(ctx.files_dir);
+                    }
+                }
+            }
+        }
+        ctx.ui_seq++;
+        return;
+    }
+
+    if (strcmp(cmd, "BTN_OK_LONG") == 0) {
+        ctx.nav_dir = 0;
+        if (strcmp(scr, "equalizer") == 0) {
+            ctx.eq_edit_track = !ctx.eq_edit_track;
+            ctx.eq_dirty = 1;
+        } else if (strcmp(scr, "files") == 0 && ctx.popup_mode == 0 && ctx.file_cursor >= 0 && ctx.file_cursor < g_dir_count) {
+            snprintf(ctx.popup_target, sizeof(ctx.popup_target), "%s", g_dir_entries[ctx.file_cursor].full_path);
+            ctx.popup_is_dir = g_dir_entries[ctx.file_cursor].is_dir;
+            ctx.popup_mode = ctx.popup_is_dir ? 2 : 1;
+            ctx.popup_cursor = 0;
+        }
+        ctx.ui_seq++;
+        return;
+    }
+
+    if (strcmp(cmd, "BTN_OK_SHORT") == 0 || strcmp(cmd, "NAV_OK") == 0) {
+        ctx.nav_dir = 0;
+        if (strcmp(scr, "player") == 0) {
+            if (ctx.state == STATE_PLAYING) {
+                ctx.tape_action = ACTION_PAUSE;
+                ctx.tape_stop_requested = 1;
+            } else {
+                ctx.state = STATE_PLAYING;
+                ctx.spin_up_active = g_settings.tape_fx_enabled ? 1 : 0;
+                ctx.tape_speed = g_settings.tape_fx_enabled ? 0.15 : 1.0;
+                ctx.tape_stop_requested = 0;
+                if (ctx.current_index < 0 && g_track_count > 0) ctx.current_index = get_next_index();
+            }
+            pthread_cond_signal(&ctx.cond);
+        } else if (strcmp(scr, "settings") == 0) {
+            adjust_setting_locked(ctx.menu_cursor, 1);
+        } else if (strcmp(scr, "equalizer") == 0) {
+            g_settings.active_eq_profile = (g_settings.active_eq_profile + 1) % 3;
+            ctx.eq_dirty = 1;
+            settings_save(SETTINGS_PATH);
+        } else if (strcmp(scr, "library") == 0) {
+            int tidx = -1;
+            if (ctx.lib_tab == 0 && ctx.lib_cursor < g_track_count) tidx = ctx.lib_cursor;
+            else if (ctx.lib_tab == 1 && ctx.lib_cursor < g_album_count) tidx = g_albums[ctx.lib_cursor].first_track_idx;
+            else if (ctx.lib_tab == 2 && ctx.lib_cursor < g_artist_count) tidx = g_artists[ctx.lib_cursor].first_track_idx;
+            if (tidx >= 0 && tidx < g_track_count) {
+                ctx.target_index = tidx;
+                if (ctx.state == STATE_PLAYING) {
+                    ctx.tape_action = ACTION_INDEX;
+                    ctx.tape_stop_requested = 1;
+                } else {
+                    ctx.current_index = tidx;
+                    ctx.state = STATE_PLAYING;
+                    ctx.spin_up_active = g_settings.tape_fx_enabled ? 1 : 0;
+                    ctx.tape_speed = g_settings.tape_fx_enabled ? 0.15 : 1.0;
+                }
+                pthread_cond_signal(&ctx.cond);
+            }
+        } else if (strcmp(scr, "files") == 0) {
+            if (ctx.popup_mode == 1) { /* File action menu */
+                int tidx = find_track_by_path_locked(ctx.popup_target);
+                if (ctx.popup_cursor == 0) { /* Delete -> Confirm */
+                    ctx.popup_mode = 3;
+                    ctx.popup_cursor = 0;
+                } else if (ctx.popup_cursor == 1 && tidx >= 0) { /* Toggle trash_candidate */
+                    if (!g_tracks[tidx].sidecar_loaded) sidecar_load(&g_tracks[tidx]);
+                    g_tracks[tidx].trash_candidate = !g_tracks[tidx].trash_candidate;
+                    sidecar_save(&g_tracks[tidx]);
+                    ctx.popup_mode = 0;
+                } else if (ctx.popup_cursor == 2) { /* Delete .txt properties */
+                    char txt[MAX_PATH];
+                    sidecar_path_for(ctx.popup_target, txt, sizeof(txt));
+                    unlink(txt);
+                    if (tidx >= 0) {
+                        g_tracks[tidx].quality_checked = 0;
+                        g_tracks[tidx].lufs_checked = 0;
+                        g_tracks[tidx].eq_custom = 0;
+                        g_tracks[tidx].trash_candidate = 0;
+                        g_tracks[tidx].skip_score = 0;
+                    }
+                    ctx.popup_mode = 0;
+                } else if (ctx.popup_cursor == 3 && tidx >= 0) { /* Toggle Favorite */
+                    if (!g_tracks[tidx].sidecar_loaded) sidecar_load(&g_tracks[tidx]);
+                    g_tracks[tidx].favorite = !g_tracks[tidx].favorite;
+                    sidecar_save(&g_tracks[tidx]);
+                    ctx.popup_mode = 0;
+                } else {
+                    ctx.popup_mode = 0;
+                }
+            } else if (ctx.popup_mode == 2) { /* Folder action menu */
+                if (ctx.popup_cursor == 0) { /* Play first track in folder */
+                    size_t plen = strlen(ctx.popup_target);
+                    for (int i = 0; i < g_track_count; i++) {
+                        if (strncmp(g_tracks[i].path, ctx.popup_target, plen) == 0) {
+                            ctx.target_index = i;
+                            if (ctx.state == STATE_PLAYING) { ctx.tape_action = ACTION_INDEX; ctx.tape_stop_requested = 1; }
+                            else { ctx.current_index = i; ctx.state = STATE_PLAYING; }
+                            pthread_cond_signal(&ctx.cond);
+                            break;
+                        }
+                    }
+                    ctx.popup_mode = 0;
+                } else if (ctx.popup_cursor == 1) { /* Delete all .txt in folder */
+                    delete_txt_in_dir(ctx.popup_target);
+                    ctx.popup_mode = 0;
+                } else if (ctx.popup_cursor == 3) { /* Delete folder -> Confirm */
+                    ctx.popup_mode = 3;
+                    ctx.popup_cursor = 0;
+                } else {
+                    ctx.popup_mode = 0;
+                }
+            } else if (ctx.popup_mode == 3) { /* Confirm delete */
+                if (ctx.popup_cursor == 1) {
+                    trash_move_item(ctx.popup_target, ctx.popup_is_dir);
+                    files_load_dir_locked(ctx.files_dir);
+                }
+                ctx.popup_mode = 0;
+            } else if (ctx.file_cursor >= 0 && ctx.file_cursor < g_dir_count) {
+                if (g_dir_entries[ctx.file_cursor].is_dir) {
+                    char next_dir[MAX_PATH];
+                    snprintf(next_dir, sizeof(next_dir), "%s", g_dir_entries[ctx.file_cursor].full_path);
+                    ctx.file_cursor = 0;
+                    files_load_dir_locked(next_dir);
+                } else {
+                    int tidx = find_track_by_path_locked(g_dir_entries[ctx.file_cursor].full_path);
+                    if (tidx >= 0) {
+                        ctx.target_index = tidx;
+                        if (ctx.state == STATE_PLAYING) { ctx.tape_action = ACTION_INDEX; ctx.tape_stop_requested = 1; }
+                        else { ctx.current_index = tidx; ctx.state = STATE_PLAYING; }
+                        pthread_cond_signal(&ctx.cond);
+                    }
+                }
+            }
+        }
+        ctx.ui_seq++;
+    }
 }
 
 static void json_escape(const char *src, char *dst, size_t dst_sz) {
@@ -957,72 +1622,14 @@ void *tcp_server_thread(void *arg) {
             }
             pthread_mutex_unlock(&ctx.lock);
             snprintf(resp, sizeof(resp), "{\"seek_pct\": %.1f}\n", pct);
-        } else if (strncmp(buf, "ENCODER ", 8) == 0) {
-            int delta = atoi(buf + 8);
-            int cur_val = 0;
+        } else if (strncmp(buf, "BTN_", 4) == 0 || strncmp(buf, "ENC_DELTA ", 10) == 0 ||
+                   strncmp(buf, "ENCODER ", 8) == 0 || strncmp(buf, "NAV_OK", 6) == 0 ||
+                   strncmp(buf, "SCRUB_START ", 12) == 0 || strncmp(buf, "SCRUB_STOP", 10) == 0) {
             pthread_mutex_lock(&ctx.lock);
-            if (strcmp(ctx.current_screen, "player") == 0 || ctx.current_screen[0] == '\0') {
-                int v = ctx.volume + delta;
-                if (v < 0) v = 0;
-                if (v > 40) v = 40;
-                ctx.volume = v;
-                g_settings.master_volume = v;
-                settings_save(&g_settings);
-                cur_val = v;
-            } else {
-                int max_items = 4;
-                if (strcmp(ctx.current_screen, "settings") == 0) max_items = 3;
-                else if (strcmp(ctx.current_screen, "equalizer") == 0) max_items = 3;
-                else if (strcmp(ctx.current_screen, "mixes") == 0) max_items = 4;
-                int c = ctx.menu_cursor + delta;
-                if (c < 0) c = 0;
-                if (c >= max_items) c = max_items - 1;
-                ctx.menu_cursor = c;
-                cur_val = c;
-            }
+            handle_physical_cmd_locked(buf);
             pthread_mutex_unlock(&ctx.lock);
             esp32_link_force_push();
-            snprintf(resp, sizeof(resp), "{\"encoder_val\": %d}\n", cur_val);
-        } else if (strncmp(buf, "NAV_OK", 6) == 0) {
-            pthread_mutex_lock(&ctx.lock);
-            if (strcmp(ctx.current_screen, "player") == 0 || ctx.current_screen[0] == '\0') {
-                if (ctx.state == STATE_PLAYING) {
-                    ctx.tape_action = ACTION_PAUSE;
-                    ctx.tape_stop_requested = 1;
-                } else {
-                    ctx.state = STATE_PLAYING;
-                    ctx.spin_up_active = g_settings.tape_fx_enabled ? 1 : 0;
-                    ctx.tape_speed = g_settings.tape_fx_enabled ? 0.15 : 1.0;
-                    ctx.tape_stop_requested = 0;
-                }
-                pthread_cond_signal(&ctx.cond);
-            } else if (strcmp(ctx.current_screen, "settings") == 0) {
-                if (ctx.menu_cursor == 0) {
-                    g_settings.tape_fx_enabled = !g_settings.tape_fx_enabled;
-                    settings_save(&g_settings);
-                } else if (ctx.menu_cursor == 2) {
-                    g_settings.active_eq_profile = (g_settings.active_eq_profile % 3) + 1;
-                    ctx.eq_dirty = 1;
-                    settings_save(&g_settings);
-                }
-            } else if (strcmp(ctx.current_screen, "mixes") == 0) {
-                g_settings.mix_mode = ctx.menu_cursor % 4;
-                ctx.shuffle = (g_settings.mix_mode != 0) ? 1 : 0;
-                settings_save(&g_settings);
-            } else if (strcmp(ctx.current_screen, "equalizer") == 0) {
-                g_settings.active_eq_profile = (ctx.menu_cursor % 3) + 1;
-                ctx.eq_dirty = 1;
-                settings_save(&g_settings);
-            } else if (strcmp(ctx.current_screen, "favorites") == 0) {
-                if (ctx.current_index >= 0 && ctx.current_index < g_track_count) {
-                    if (!g_tracks[ctx.current_index].sidecar_loaded) sidecar_load(&g_tracks[ctx.current_index]);
-                    g_tracks[ctx.current_index].favorite = !g_tracks[ctx.current_index].favorite;
-                    sidecar_save(&g_tracks[ctx.current_index]);
-                }
-            }
-            pthread_mutex_unlock(&ctx.lock);
-            esp32_link_force_push();
-            snprintf(resp, sizeof(resp), "{\"nav_ok\": 1}\n");
+            snprintf(resp, sizeof(resp), "{\"ok\": 1}\n");
         } else if (strncmp(buf, "ESP_LINK ", 9) == 0) {
             int en = atoi(buf + 9) ? 1 : 0;
             esp32_link_set_enabled(en);
@@ -1148,6 +1755,8 @@ void *tcp_server_thread(void *arg) {
 static void esp_snapshot_cb(EspUiSnapshot *out) {
     pthread_mutex_lock(&ctx.lock);
     snprintf(out->current_screen, sizeof(out->current_screen), "%s", ctx.current_screen[0] ? ctx.current_screen : "player");
+    out->nav_dir = ctx.nav_dir;
+    ctx.nav_dir = 0; /* consume animation trigger once */
     out->track_idx = ctx.current_index;
     if (ctx.current_index >= 0 && ctx.current_index < g_track_count) {
         TrackMeta *t = &g_tracks[ctx.current_index];
@@ -1158,6 +1767,11 @@ static void esp_snapshot_cb(EspUiSnapshot *out) {
         snprintf(out->quality, sizeof(out->quality), "%s", t->quality_verdict);
         out->q_bits = t->quality_bits_real;
         out->q_cutoff = t->quality_cutoff_hz;
+        out->lufs_checked = t->lufs_checked;
+        out->lufs_val = t->lufs_integrated;
+        out->repeat_today = t->repeat_today;
+        out->skip_score = t->skip_score;
+        out->trash_flag = t->trash_candidate;
         out->track_eq = t->eq_custom;
         out->fav = t->favorite;
     } else {
@@ -1170,29 +1784,114 @@ static void esp_snapshot_cb(EspUiSnapshot *out) {
     out->vol = ctx.volume;
     out->mix_mode = g_settings.mix_mode;
     out->tape_fx = g_settings.tape_fx_enabled;
+    out->lufs_on = g_settings.lufs_enabled;
+    out->bg_style = g_settings.bg_style;
+    out->scrub_dir = ctx.scrub_dir;
     out->eq_profile = g_settings.active_eq_profile;
+    out->eq_band = ctx.eq_band;
+    out->eq_edit_track = ctx.eq_edit_track;
+    int p = g_settings.active_eq_profile;
+    if (p < 0 || p > 2) p = 0;
+    for (int i = 0; i < 7; i++) {
+        if (ctx.eq_edit_track && ctx.current_index >= 0 && ctx.current_index < g_track_count) {
+            out->eq_vals[i] = g_tracks[ctx.current_index].eq_bands[i];
+        } else {
+            out->eq_vals[i] = g_settings.eq_profiles[p][i];
+        }
+    }
     out->menu_cursor = ctx.menu_cursor;
+    out->total_tracks = g_track_count;
+    out->total_albums = g_album_count;
+    snprintf(out->usb_health, sizeof(out->usb_health), "%s", g_usb_health);
+    out->ui_seq = ctx.ui_seq;
+
+    /* Settings screen centered item */
+    if (strcmp(out->current_screen, "settings") == 0) {
+        int si = ctx.menu_cursor;
+        if (si < 0) si = 0; if (si > 5) si = 5;
+        out->set_idx = si;
+        const char *bg_names[4] = { "Waves", "Aura", "Rings", "Pure Dark" };
+        if (si == 0) {
+            snprintf(out->set_label, sizeof(out->set_label), "Тейп стоп");
+            snprintf(out->set_val, sizeof(out->set_val), "%s", g_settings.tape_fx_enabled ? "On" : "Off");
+        } else if (si == 1) {
+            snprintf(out->set_label, sizeof(out->set_label), "LUFS авто-громкость");
+            snprintf(out->set_val, sizeof(out->set_val), "%s", g_settings.lufs_enabled ? "On" : "Off");
+        } else if (si == 2) {
+            snprintf(out->set_label, sizeof(out->set_label), "Фон интерфейса");
+            snprintf(out->set_val, sizeof(out->set_val), "%s", bg_names[g_settings.bg_style & 3]);
+        } else if (si == 3) {
+            snprintf(out->set_label, sizeof(out->set_label), "Таймер сна");
+            if (g_settings.sleep_timer_min > 0) snprintf(out->set_val, sizeof(out->set_val), "%d мин", g_settings.sleep_timer_min);
+            else snprintf(out->set_val, sizeof(out->set_val), "Off");
+        } else if (si == 4) {
+            snprintf(out->set_label, sizeof(out->set_label), "Корзина (.Trash)");
+            snprintf(out->set_val, sizeof(out->set_val), "Очистить (%d)", g_trash_count);
+        } else {
+            snprintf(out->set_label, sizeof(out->set_label), "Wi-Fi сеть");
+            snprintf(out->set_val, sizeof(out->set_val), "192.168.5.1");
+        }
+    }
+    /* Library paginated window */
+    else if (strcmp(out->current_screen, "library") == 0) {
+        out->lib_tab = ctx.lib_tab;
+        int tot = (ctx.lib_tab == 0) ? g_track_count : (ctx.lib_tab == 1 ? g_album_count : g_artist_count);
+        if (ctx.lib_cursor >= tot && tot > 0) ctx.lib_cursor = tot - 1;
+        out->list_cursor = ctx.lib_cursor;
+        out->list_total = tot;
+        int off = ctx.lib_cursor - 2;
+        if (off < 0) off = 0;
+        if (tot > ESP_MAX_LIST_ITEMS && off > tot - ESP_MAX_LIST_ITEMS) off = tot - ESP_MAX_LIST_ITEMS;
+        out->list_offset = off;
+        out->list_count = 0;
+        for (int i = off; i < tot && out->list_count < ESP_MAX_LIST_ITEMS; i++) {
+            EspListItem *it = &out->items[out->list_count++];
+            it->is_dir = (ctx.lib_tab != 0) ? 1 : 0;
+            it->is_trash = 0;
+            if (ctx.lib_tab == 0) {
+                snprintf(it->label, sizeof(it->label), "%s", g_tracks[i].title);
+                it->is_trash = g_tracks[i].trash_candidate ? 1 : 0;
+            } else if (ctx.lib_tab == 1) {
+                snprintf(it->label, sizeof(it->label), "%s (%d)", g_albums[i].name, g_albums[i].track_count);
+            } else {
+                snprintf(it->label, sizeof(it->label), "%s (%d)", g_artists[i].name, g_artists[i].track_count);
+            }
+        }
+    }
+    /* Files paginated window */
+    else if (strcmp(out->current_screen, "files") == 0) {
+        const char *rel = ctx.files_dir;
+        if (strncmp(rel, g_music_root, strlen(g_music_root)) == 0) {
+            rel += strlen(g_music_root);
+            if (*rel == '/') rel++;
+        }
+        snprintf(out->files_dir, sizeof(out->files_dir), "/%s", rel);
+        out->list_cursor = ctx.file_cursor;
+        out->list_total = g_dir_count;
+        int off = ctx.file_cursor - 2;
+        if (off < 0) off = 0;
+        if (g_dir_count > ESP_MAX_LIST_ITEMS && off > g_dir_count - ESP_MAX_LIST_ITEMS) off = g_dir_count - ESP_MAX_LIST_ITEMS;
+        out->list_offset = off;
+        out->list_count = 0;
+        for (int i = off; i < g_dir_count && out->list_count < ESP_MAX_LIST_ITEMS; i++) {
+            EspListItem *it = &out->items[out->list_count++];
+            snprintf(it->label, sizeof(it->label), "%s", g_dir_entries[i].name);
+            it->is_dir = g_dir_entries[i].is_dir;
+            it->is_trash = 0;
+        }
+        out->popup_mode = ctx.popup_mode;
+        out->popup_cursor = ctx.popup_cursor;
+        const char *pt = strrchr(ctx.popup_target, '/');
+        snprintf(out->popup_title, sizeof(out->popup_title), "%s", pt ? pt + 1 : ctx.popup_target);
+    }
     pthread_mutex_unlock(&ctx.lock);
 }
 
 static void esp_cmd_cb(const char *cmd) {
     pthread_mutex_lock(&ctx.lock);
-    if (strstr(cmd, "\"next\"")) {
-        ctx.tape_action = ACTION_NEXT; ctx.tape_stop_requested = 1; pthread_cond_signal(&ctx.cond);
-    } else if (strstr(cmd, "\"prev\"")) {
-        ctx.tape_action = ACTION_PREV; ctx.tape_stop_requested = 1; pthread_cond_signal(&ctx.cond);
-    } else if (strstr(cmd, "\"toggle\"") || strstr(cmd, "\"play\"") || strstr(cmd, "\"pause\"")) {
-        if (ctx.state == STATE_PLAYING) {
-            ctx.tape_action = ACTION_PAUSE; ctx.tape_stop_requested = 1;
-        } else {
-            ctx.state = STATE_PLAYING;
-            ctx.spin_up_active = g_settings.tape_fx_enabled ? 1 : 0;
-            ctx.tape_speed = g_settings.tape_fx_enabled ? 0.15 : 1.0;
-            if (ctx.current_index < 0 && g_track_count > 0) ctx.current_index = get_next_index();
-            pthread_cond_signal(&ctx.cond);
-        }
-    }
+    handle_physical_cmd_locked(cmd);
     pthread_mutex_unlock(&ctx.lock);
+    esp32_link_force_push();
 }
 
 int main(int argc, char **argv) {
@@ -1203,6 +1902,8 @@ int main(int argc, char **argv) {
     fflush(stdout);
     rng_init();
     settings_load(SETTINGS_PATH);
+    g_settings.boot_count++;
+    settings_save(SETTINGS_PATH);
 
     memset(&ctx, 0, sizeof(ctx));
     ctx.current_index = -1;
@@ -1233,6 +1934,12 @@ int main(int argc, char **argv) {
     } else {
         snprintf(g_music_root, sizeof(g_music_root), "/mnt/exUDISK");
     }
+
+    trash_purge_old(0);
+    usb_health_refresh();
+    pthread_mutex_lock(&ctx.lock);
+    files_load_dir_locked(g_music_root);
+    pthread_mutex_unlock(&ctx.lock);
 
     char cache_path[MAX_PATH];
     snprintf(cache_path, sizeof(cache_path), "%s/.library_index.cache", g_music_root);

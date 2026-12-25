@@ -182,6 +182,7 @@ static void *esp32_worker(void *arg) {
     int last_vol = -1;
     int last_pos = -1;
     int last_cursor = -1;
+    uint32_t last_seq = 0;
     char last_qual[48] = "";
     char last_screen[24] = "";
 
@@ -256,6 +257,7 @@ static void *esp32_worker(void *arg) {
             s.accent_rgb888 = cur_art.accent_rgb888;
 
             int dirty = g_force_push || track_changed ||
+                        (s.ui_seq != last_seq) ||
                         (s.state != last_state) || (s.vol != last_vol) ||
                         (s.state == 1 && s.pos_sec != last_pos) ||
                         (s.menu_cursor != last_cursor) ||
@@ -263,18 +265,53 @@ static void *esp32_worker(void *arg) {
                         (strcmp(s.current_screen, last_screen) != 0);
 
             if (dirty) {
-                char et[256], ea[192], ealb[192], json[1024], hdr[64];
+                char et[256], ea[192], ealb[192], euh[128], esl[96], esv[96], efd[128], ept[96];
+                static char json[2400];
+                char hdr[64];
                 json_esc(s.title, et, sizeof(et));
                 json_esc(s.artist, ea, sizeof(ea));
                 json_esc(s.album, ealb, sizeof(ealb));
+                json_esc(s.usb_health, euh, sizeof(euh));
+                json_esc(s.set_label, esl, sizeof(esl));
+                json_esc(s.set_val, esv, sizeof(esv));
+                json_esc(s.files_dir, efd, sizeof(efd));
+                json_esc(s.popup_title, ept, sizeof(ept));
 
                 const char *st_str = (s.state == 1) ? "playing" : (s.state == 2) ? "paused" : "stopped";
                 int jlen = snprintf(json, sizeof(json),
-                    "{\"current_screen\":\"%s\",\"state\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\",\"album\":\"%s\",\"pos\":%d,\"dur\":%d,\"vol\":%d,\"mix\":%d,\"tape_fx\":%d,\"eq_profile\":%d,\"track_eq\":%d,\"fav\":%d,\"cursor\":%d,\"quality\":\"%s\",\"q_bits\":%d,\"q_cutoff\":%d,\"bg\":\"#%06X\",\"accent\":\"#%06X\"}\n",
-                    s.current_screen, st_str, et, ea, ealb, s.pos_sec, s.dur_sec, s.vol,
-                    s.mix_mode, s.tape_fx, s.eq_profile, s.track_eq, s.fav, s.menu_cursor,
-                    s.quality, s.q_bits, s.q_cutoff,
+                    "{\"current_screen\":\"%s\",\"nav_dir\":%d,\"state\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\",\"pos\":%d,\"dur\":%d,\"vol\":%d,\"mix\":%d,\"tape_fx\":%d,\"lufs_on\":%d,\"bg_style\":%d,\"scrub\":%d,\"eq_profile\":%d,\"eq_band\":%d,\"eq_edit_tr\":%d,\"track_eq\":%d,\"eq_vals\":[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f],\"fav\":%d,\"cursor\":%d,\"quality\":\"%s\",\"q_bits\":%d,\"q_cutoff\":%d,\"bg\":\"#%06X\",\"accent\":\"#%06X\"",
+                    s.current_screen, s.nav_dir, st_str, et, ea, s.pos_sec, s.dur_sec, s.vol,
+                    s.mix_mode, s.tape_fx, s.lufs_on, s.bg_style, s.scrub_dir,
+                    s.eq_profile, s.eq_band, s.eq_edit_track, s.track_eq,
+                    s.eq_vals[0], s.eq_vals[1], s.eq_vals[2], s.eq_vals[3],
+                    s.eq_vals[4], s.eq_vals[5], s.eq_vals[6],
+                    s.fav, s.menu_cursor, s.quality, s.q_bits, s.q_cutoff,
                     (unsigned)s.bg_rgb888, (unsigned)s.accent_rgb888);
+
+                if (strcmp(s.current_screen, "settings") == 0) {
+                    jlen += snprintf(json + jlen, sizeof(json) - (size_t)jlen,
+                        ",\"set_idx\":%d,\"set_label\":\"%s\",\"set_val\":\"%s\"",
+                        s.set_idx, esl, esv);
+                } else if (strcmp(s.current_screen, "stats") == 0) {
+                    jlen += snprintf(json + jlen, sizeof(json) - (size_t)jlen,
+                        ",\"usb_health\":\"%s\",\"lufs_chk\":%d,\"lufs_val\":%.1f,\"rep\":%d,\"skip\":%d,\"tr\":%d,\"tot\":%d,\"alb\":%d",
+                        euh, s.lufs_checked, s.lufs_val, s.repeat_today, s.skip_score,
+                        s.trash_flag, s.total_tracks, s.total_albums);
+                } else if (strcmp(s.current_screen, "library") == 0 || strcmp(s.current_screen, "files") == 0) {
+                    jlen += snprintf(json + jlen, sizeof(json) - (size_t)jlen,
+                        ",\"lib_tab\":%d,\"l_cur\":%d,\"l_tot\":%d,\"l_off\":%d,\"f_dir\":\"%s\",\"popup\":%d,\"p_cur\":%d,\"p_title\":\"%s\",\"items\":[",
+                        s.lib_tab, s.list_cursor, s.list_total, s.list_offset, efd,
+                        s.popup_mode, s.popup_cursor, ept);
+                    for (int i = 0; i < s.list_count && i < ESP_MAX_LIST_ITEMS && jlen < (int)sizeof(json) - 128; i++) {
+                        char ei[128];
+                        json_esc(s.items[i].label, ei, sizeof(ei));
+                        jlen += snprintf(json + jlen, sizeof(json) - (size_t)jlen,
+                            "%s{\"t\":\"%s\",\"d\":%d,\"tr\":%d}",
+                            i > 0 ? "," : "", ei, s.items[i].is_dir, s.items[i].is_trash);
+                    }
+                    jlen += snprintf(json + jlen, sizeof(json) - (size_t)jlen, "]");
+                }
+                jlen += snprintf(json + jlen, sizeof(json) - (size_t)jlen, "}\n");
 
                 int hlen = snprintf(hdr, sizeof(hdr), "@JSON %d\n", jlen);
                 if (write_all(fd, hdr, (size_t)hlen) < 0 || write_all(fd, json, (size_t)jlen) < 0) {
@@ -294,12 +331,13 @@ static void *esp32_worker(void *arg) {
                 last_vol = s.vol;
                 last_pos = s.pos_sec;
                 last_cursor = s.menu_cursor;
+                last_seq = s.ui_seq;
                 snprintf(last_qual, sizeof(last_qual), "%s", s.quality);
                 snprintf(last_screen, sizeof(last_screen), "%s", s.current_screen);
                 g_force_push = 0;
             }
         }
-        usleep(120000);
+        usleep(60000);
     }
     return NULL;
 }
