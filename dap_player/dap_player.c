@@ -36,7 +36,7 @@
 #define DAC_RATE 48000
 #define DAC_CHANNELS 2
 #define BUFFER_FRAMES 1024
-#define FIFO_MAX_FRAMES 8192
+#define FIFO_MAX_FRAMES 20480
 
 typedef enum {
     STATE_STOPPED,
@@ -755,13 +755,13 @@ void *audio_playback_thread(void *arg) {
                 esp32_link_force_push();
             }
 
-            // Smooth 4x Tape Scrub (FF / REW) & Deceleration (ZERO conflict with Tape-Stop!)
+            // Smooth 15x Tape Scrub (FF / REW) & Fast Deceleration (ZERO conflict with Tape-Stop!)
             if (scrub != 0) {
                 spin_up = 0;
                 tape_stop = 0;
                 fade_gain = 1.0f;
-                speed += 0.07;
-                if (speed > 4.0) speed = 4.0;
+                speed = (speed < 1.0) ? 1.0 : (speed * 1.08 + 0.08);
+                if (speed > 15.0) speed = 15.0;
                 pthread_mutex_lock(&ctx.lock);
                 ctx.tape_speed = speed;
                 ctx.spin_up_active = 0;
@@ -775,7 +775,7 @@ void *audio_playback_thread(void *arg) {
                     if (nf <= 0) {
                         pthread_mutex_lock(&ctx.lock);
                         ctx.current_index = get_prev_index();
-                        ctx.tape_speed = speed; /* preserve 4x across prev track */
+                        ctx.tape_speed = speed; /* preserve scrub speed across prev track */
                         pthread_mutex_unlock(&ctx.lock);
                         playing = 0;
                         break;
@@ -790,9 +790,9 @@ void *audio_playback_thread(void *arg) {
                     pthread_mutex_unlock(&ctx.lock);
                 }
             } else if (speed > 1.0 && !tape_stop) {
-                /* Smooth deceleration after releasing scrub button: 4.0x -> 1.0x */
-                speed -= 0.09;
-                if (speed < 1.0) speed = 1.0;
+                /* Fast smooth deceleration after releasing scrub button: 15.0x -> 1.0x in ~0.25s */
+                speed *= 0.72;
+                if (speed < 1.05) speed = 1.0;
                 pthread_mutex_lock(&ctx.lock);
                 ctx.tape_speed = speed;
                 pthread_mutex_unlock(&ctx.lock);
@@ -947,7 +947,7 @@ void *audio_playback_thread(void *arg) {
                             actually_read = (int)(mp3dec_ex_read(&mp3, fifo_buf + fifo_count * DAC_CHANNELS, to_read * ch) / ch);
                         }
                     }
-                    if (actually_read > 0 && scrub == 0) {
+                    if (actually_read > 0 && scrub == 0 && speed <= 1.05) {
                         played_1x_frames += (uint64_t)actually_read;
                         if (qa.enabled) {
                             qa_feed_frames(&qa, fifo_buf + fifo_count * DAC_CHANNELS, actually_read, raw_lsb_mask);
@@ -1120,29 +1120,30 @@ static void handle_physical_cmd_locked(const char *cmd) {
             g_settings.master_volume = v;
             settings_save(SETTINGS_PATH);
         } else if (strcmp(scr, "settings") == 0) {
-            int c = ctx.menu_cursor + delta;
-            if (c < 0) c = 0; if (c > 5) c = 5;
-            ctx.menu_cursor = c;
+            /* Infinite wrap-around scroll: 1 step per scroll event */
+            int step = (delta > 0) ? 1 : -1;
+            ctx.menu_cursor = (ctx.menu_cursor + step + 6) % 6;
         } else if (strcmp(scr, "equalizer") == 0) {
             int b = ctx.eq_band;
-            if (b < 0) b = 0; if (b >= EQ_BANDS) b = EQ_BANDS - 1;
-            if (ctx.eq_edit_track && ctx.current_index >= 0 && ctx.current_index < g_track_count) {
-                TrackMeta *t = &g_tracks[ctx.current_index];
-                if (!t->sidecar_loaded) sidecar_load(t);
-                t->eq_custom = 1;
-                t->eq_bands[b] += (float)delta * 0.5f;
-                if (t->eq_bands[b] > 12.0f) t->eq_bands[b] = 12.0f;
-                if (t->eq_bands[b] < -12.0f) t->eq_bands[b] = -12.0f;
-                sidecar_save(t);
-            } else {
-                int p = g_settings.active_eq_profile;
-                if (p < 0 || p > 2) p = 0;
-                g_settings.eq_profiles[p][b] += (float)delta * 0.5f;
-                if (g_settings.eq_profiles[p][b] > 12.0f) g_settings.eq_profiles[p][b] = 12.0f;
-                if (g_settings.eq_profiles[p][b] < -12.0f) g_settings.eq_profiles[p][b] = -12.0f;
-                settings_save(SETTINGS_PATH);
+            if (b >= 0 && b < EQ_BANDS) {
+                if (ctx.eq_edit_track && ctx.current_index >= 0 && ctx.current_index < g_track_count) {
+                    TrackMeta *t = &g_tracks[ctx.current_index];
+                    if (!t->sidecar_loaded) sidecar_load(t);
+                    t->eq_custom = 1;
+                    t->eq_bands[b] += (float)delta * 1.0f;
+                    if (t->eq_bands[b] > 12.0f) t->eq_bands[b] = 12.0f;
+                    if (t->eq_bands[b] < -12.0f) t->eq_bands[b] = -12.0f;
+                    sidecar_save(t);
+                } else {
+                    int p = g_settings.active_eq_profile;
+                    if (p < 0 || p > 2) p = 0;
+                    g_settings.eq_profiles[p][b] += (float)delta * 1.0f;
+                    if (g_settings.eq_profiles[p][b] > 12.0f) g_settings.eq_profiles[p][b] = 12.0f;
+                    if (g_settings.eq_profiles[p][b] < -12.0f) g_settings.eq_profiles[p][b] = -12.0f;
+                    settings_save(SETTINGS_PATH);
+                }
+                ctx.eq_dirty = 1;
             }
-            ctx.eq_dirty = 1;
         } else if (strcmp(scr, "library") == 0) {
             int max_n = (ctx.lib_tab == 0) ? g_track_count : (ctx.lib_tab == 1 ? g_album_count : g_artist_count);
             if (max_n > 0) {
@@ -1181,7 +1182,8 @@ static void handle_physical_cmd_locked(const char *cmd) {
         } else if (strcmp(scr, "settings") == 0) {
             adjust_setting_locked(ctx.menu_cursor, dir);
         } else if (strcmp(scr, "equalizer") == 0) {
-            ctx.eq_band = (ctx.eq_band + dir + EQ_BANDS) % EQ_BANDS;
+            /* 0..6 = 7 bands, 7 = RESET button */
+            ctx.eq_band = (ctx.eq_band + dir + (EQ_BANDS + 1)) % (EQ_BANDS + 1);
         } else if (strcmp(scr, "library") == 0) {
             ctx.lib_tab = (ctx.lib_tab + dir + 3) % 3;
             ctx.lib_cursor = 0;
@@ -1247,9 +1249,26 @@ static void handle_physical_cmd_locked(const char *cmd) {
         } else if (strcmp(scr, "settings") == 0) {
             adjust_setting_locked(ctx.menu_cursor, 1);
         } else if (strcmp(scr, "equalizer") == 0) {
-            g_settings.active_eq_profile = (g_settings.active_eq_profile + 1) % 3;
-            ctx.eq_dirty = 1;
-            settings_save(SETTINGS_PATH);
+            if (ctx.eq_band == EQ_BANDS) {
+                /* RESET button pressed! Zero all 7 bands of active Master or Track EQ */
+                if (ctx.eq_edit_track && ctx.current_index >= 0 && ctx.current_index < g_track_count) {
+                    TrackMeta *t = &g_tracks[ctx.current_index];
+                    if (!t->sidecar_loaded) sidecar_load(t);
+                    for (int i = 0; i < EQ_BANDS; i++) t->eq_bands[i] = 0.0f;
+                    t->eq_custom = 0;
+                    sidecar_save(t);
+                } else {
+                    int p = g_settings.active_eq_profile;
+                    if (p < 0 || p > 2) p = 0;
+                    for (int i = 0; i < EQ_BANDS; i++) g_settings.eq_profiles[p][i] = 0.0f;
+                    settings_save(SETTINGS_PATH);
+                }
+                ctx.eq_dirty = 1;
+            } else {
+                g_settings.active_eq_profile = (g_settings.active_eq_profile + 1) % 3;
+                ctx.eq_dirty = 1;
+                settings_save(SETTINGS_PATH);
+            }
         } else if (strcmp(scr, "library") == 0) {
             int tidx = -1;
             if (ctx.lib_tab == 0 && ctx.lib_cursor < g_track_count) tidx = ctx.lib_cursor;
