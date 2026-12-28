@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sched.h>
 #include <math.h>
 
 #define DR_FLAC_IMPLEMENTATION
@@ -464,11 +465,64 @@ static void mark_track_completed_locked(int idx) {
     sidecar_save(&g_tracks[idx]);
 }
 
-int get_next_index() {
+/* 20-Track Play History + 10-Track Adaptive Lookahead Queue */
+#define HISTORY_MAX 20
+#define QUEUE_MAX   10
+static int g_history[HISTORY_MAX];
+static int g_hist_count = 0;
+static int g_queue[QUEUE_MAX];
+static int g_queue_count = 0;
+
+static int in_queue_locked(int idx) {
+    for (int i = 0; i < g_queue_count; i++) if (g_queue[i] == idx) return 1;
+    return 0;
+}
+
+static int pick_adaptive_next_locked(int base_idx);
+
+static void queue_refill_locked(void) {
+    if (g_track_count <= 0) { g_queue_count = 0; return; }
+    int guard = 0;
+    while (g_queue_count < QUEUE_MAX && guard++ < 64) {
+        int base = (g_queue_count > 0) ? g_queue[g_queue_count - 1] : ctx.current_index;
+        if (base < 0 || base >= g_track_count) base = 0;
+        int cand = pick_adaptive_next_locked(base);
+        if (cand < 0 || cand >= g_track_count) break;
+        if (g_track_count > QUEUE_MAX + 2 && (cand == ctx.current_index || in_queue_locked(cand))) {
+            continue;
+        }
+        g_queue[g_queue_count++] = cand;
+    }
+}
+
+static void queue_rebuild_locked(void) {
+    g_queue_count = 0;
+    queue_refill_locked();
+}
+
+static void history_push_locked(int idx) {
+    if (idx < 0 || idx >= g_track_count) return;
+    if (g_hist_count > 0 && g_history[g_hist_count - 1] == idx) return;
+    if (g_hist_count >= HISTORY_MAX) {
+        memmove(&g_history[0], &g_history[1], (HISTORY_MAX - 1) * sizeof(int));
+        g_hist_count = HISTORY_MAX - 1;
+    }
+    g_history[g_hist_count++] = idx;
+}
+
+static void queue_push_front_locked(int idx) {
+    if (idx < 0 || idx >= g_track_count) return;
+    int move_n = (g_queue_count < QUEUE_MAX) ? g_queue_count : (QUEUE_MAX - 1);
+    if (move_n > 0) memmove(&g_queue[1], &g_queue[0], (size_t)move_n * sizeof(int));
+    g_queue[0] = idx;
+    if (g_queue_count < QUEUE_MAX) g_queue_count++;
+}
+
+static int pick_adaptive_next_locked(int base_idx) {
     if (g_track_count == 0) return -1;
     int mode = g_settings.mix_mode;
     if (mode == 0 && !ctx.shuffle) {
-        return (ctx.current_index + 1) % g_track_count;
+        return (base_idx + 1) % g_track_count;
     }
     if (mode == 0 && ctx.shuffle) mode = 1;
 
@@ -478,7 +532,7 @@ int get_next_index() {
     static uint16_t weights[MAX_TRACKS];
 
     for (int i = 0; i < g_track_count; i++) {
-        if (i == ctx.current_index && g_track_count > 1) {
+        if (i == base_idx && g_track_count > 1) {
             weights[i] = 0;
             continue;
         }
@@ -517,6 +571,22 @@ int get_next_index() {
     return best_idx;
 }
 
+int get_next_index() {
+    if (g_track_count == 0) return -1;
+    if (ctx.current_index >= 0 && ctx.current_index < g_track_count) {
+        history_push_locked(ctx.current_index);
+    }
+    queue_refill_locked();
+    if (g_queue_count > 0) {
+        int next = g_queue[0];
+        g_queue_count--;
+        if (g_queue_count > 0) memmove(&g_queue[0], &g_queue[1], (size_t)g_queue_count * sizeof(int));
+        queue_refill_locked();
+        return next;
+    }
+    return pick_adaptive_next_locked(ctx.current_index >= 0 ? ctx.current_index : 0);
+}
+
 int get_prev_index() {
     if (g_track_count == 0) return -1;
     if (ctx.pending_skip_idx >= 0 && ctx.pending_skip_idx < g_track_count) {
@@ -524,15 +594,30 @@ int get_prev_index() {
         ctx.pending_skip_idx = -1; /* Cancel skip penalty on return! */
         printf("[STATS] Skip penalty canceled by returning to '%s'\n", g_tracks[back].title);
         fflush(stdout);
+        if (ctx.current_index >= 0 && ctx.current_index < g_track_count) {
+            queue_push_front_locked(ctx.current_index);
+        }
+        if (g_hist_count > 0 && g_history[g_hist_count - 1] == back) g_hist_count--;
         return back;
     }
+    if (g_hist_count > 0) {
+        if (ctx.current_index >= 0 && ctx.current_index < g_track_count) {
+            queue_push_front_locked(ctx.current_index);
+        }
+        return g_history[--g_hist_count];
+    }
     if (g_settings.mix_mode > 0 || ctx.shuffle) {
-        return get_next_index();
+        return pick_adaptive_next_locked(ctx.current_index >= 0 ? ctx.current_index : 0);
     }
     return (ctx.current_index - 1 + g_track_count) % g_track_count;
 }
 
 void *audio_playback_thread(void *arg) {
+    /* Real-time priority so audio ALWAYS preempts Wi-Fi, ESP32 JPEG decode, and bg scan */
+    struct sched_param sp;
+    sp.sched_priority = 20;
+    pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+
     struct pcm_config config;
     memset(&config, 0, sizeof(config));
     config.channels = DAC_CHANNELS;
@@ -686,6 +771,7 @@ void *audio_playback_thread(void *arg) {
         int fifo_count = 0;
         double frac_pos = 0.0;
         int playing = 1;
+        int rew_tick = 0;
 
         while (playing) {
             pthread_mutex_lock(&ctx.lock);
@@ -769,25 +855,31 @@ void *audio_playback_thread(void *arg) {
                 pthread_mutex_unlock(&ctx.lock);
 
                 if (scrub < 0 && srate > 0 && total_f > 0) {
-                    int64_t step_back = (int64_t)((double)BUFFER_FRAMES * ((double)srate / (double)DAC_RATE) * speed * 1.45);
-                    if (step_back < 1024) step_back = 1024;
-                    int64_t nf = (int64_t)ctx.current_pos_frames - step_back;
-                    if (nf <= 0) {
+                    /* Seek backward every ~105ms (5 buffers) instead of every 21ms -> eliminates FLAC seek stutter! */
+                    if (rew_tick == 0) {
+                        int64_t step_back = (int64_t)((double)srate * speed * 0.12);
+                        if (step_back < 4096) step_back = 4096;
+                        int64_t nf = (int64_t)ctx.current_pos_frames - step_back;
+                        if (nf <= 0) {
+                            pthread_mutex_lock(&ctx.lock);
+                            ctx.current_index = get_prev_index();
+                            ctx.tape_speed = speed; /* preserve scrub speed across prev track */
+                            pthread_mutex_unlock(&ctx.lock);
+                            playing = 0;
+                            break;
+                        }
+                        if (flac) drflac_seek_to_pcm_frame(flac, (drflac_uint64)nf);
+                        else if (is_wav) drwav_seek_to_pcm_frame(&wav, (drwav_uint64)nf);
+                        else if (is_mp3) mp3dec_ex_seek(&mp3, (uint64_t)nf * (uint64_t)ch);
+                        fifo_count = 0;
+                        frac_pos = 0.0;
                         pthread_mutex_lock(&ctx.lock);
-                        ctx.current_index = get_prev_index();
-                        ctx.tape_speed = speed; /* preserve scrub speed across prev track */
+                        ctx.current_pos_frames = (uint64_t)nf;
                         pthread_mutex_unlock(&ctx.lock);
-                        playing = 0;
-                        break;
                     }
-                    if (flac) drflac_seek_to_pcm_frame(flac, (drflac_uint64)nf);
-                    else if (is_wav) drwav_seek_to_pcm_frame(&wav, (drwav_uint64)nf);
-                    else if (is_mp3) mp3dec_ex_seek(&mp3, (uint64_t)nf * (uint64_t)ch);
-                    fifo_count = 0;
-                    frac_pos = 0.0;
-                    pthread_mutex_lock(&ctx.lock);
-                    ctx.current_pos_frames = (uint64_t)nf;
-                    pthread_mutex_unlock(&ctx.lock);
+                    rew_tick = (rew_tick + 1) % 5;
+                } else {
+                    rew_tick = 0;
                 }
             } else if (speed > 1.0 && !tape_stop) {
                 /* Fast smooth deceleration after releasing scrub button: 15.0x -> 1.0x in ~0.25s */
@@ -852,12 +944,33 @@ void *audio_playback_thread(void *arg) {
                             }
                             ctx.pending_skip_idx = playing_idx;
                         }
-                        ctx.current_index = (action == ACTION_INDEX) ? target_idx : get_next_index();
+                        if (action == ACTION_INDEX) {
+                            history_push_locked(playing_idx);
+                            ctx.current_index = target_idx;
+                            queue_rebuild_locked();
+                        } else {
+                            ctx.current_index = get_next_index();
+                        }
                         ctx.tape_action = ACTION_NONE;
                         playing = 0;
                         pthread_mutex_unlock(&ctx.lock);
                         break;
                     } else if (action == ACTION_PREV) {
+                        if (srate > 0 && ctx.current_pos_frames > (uint64_t)srate * 15ULL) {
+                            /* Played > 15s: restart current track cleanly from 0:00! */
+                            ctx.current_pos_frames = 0;
+                            ctx.tape_action = ACTION_NONE;
+                            ctx.spin_up_active = g_settings.tape_fx_enabled ? 1 : 0;
+                            ctx.tape_speed = g_settings.tape_fx_enabled ? 0.15 : 1.0;
+                            pthread_mutex_unlock(&ctx.lock);
+                            if (flac) drflac_seek_to_pcm_frame(flac, 0);
+                            else if (is_wav) drwav_seek_to_pcm_frame(&wav, 0);
+                            else if (is_mp3) mp3dec_ex_seek(&mp3, 0);
+                            fifo_count = 0;
+                            frac_pos = 0.0;
+                            esp32_link_force_push();
+                            continue;
+                        }
                         ctx.current_index = get_prev_index();
                         ctx.tape_action = ACTION_NONE;
                         playing = 0;
@@ -896,6 +1009,9 @@ void *audio_playback_thread(void *arg) {
                 }
 
                 int to_read = FIFO_MAX_FRAMES - fifo_count;
+                /* Cap normal 1x read chunk to 2048 frames (~16KB) so USB flash reads NEVER stall 192kHz DAC! */
+                int max_chunk = (scrub != 0) ? 16384 : 2048;
+                if (to_read > max_chunk) to_read = max_chunk;
                 if (to_read > 0) {
                     int actually_read = 0;
                     uint32_t raw_lsb_mask = 0;
@@ -1502,6 +1618,7 @@ void *tcp_server_thread(void *arg) {
             pthread_mutex_lock(&ctx.lock);
             ctx.shuffle = !ctx.shuffle;
             g_settings.mix_mode = ctx.shuffle ? 1 : 0;
+            queue_rebuild_locked();
             settings_save(SETTINGS_PATH);
             snprintf(resp, sizeof(resp), "{\"shuffle\": %d, \"mix\": %d}\n", ctx.shuffle, g_settings.mix_mode);
             pthread_mutex_unlock(&ctx.lock);
@@ -1511,6 +1628,7 @@ void *tcp_server_thread(void *arg) {
             pthread_mutex_lock(&ctx.lock);
             g_settings.mix_mode = m;
             ctx.shuffle = (m > 0) ? 1 : 0;
+            queue_rebuild_locked();
             settings_save(SETTINGS_PATH);
             snprintf(resp, sizeof(resp), "{\"mix\": %d, \"shuffle\": %d}\n", m, ctx.shuffle);
             pthread_mutex_unlock(&ctx.lock);
