@@ -173,7 +173,6 @@ int sidecar_save(const TrackMeta *t) {
     fprintf(fp, "peak_db=%.2f\n", t->peak_db);
 
     fflush(fp);
-    fsync(fileno(fp));
     fclose(fp);
     g_txt_writes++;
     return rename(tmp_path, txt_path);

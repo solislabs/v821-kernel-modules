@@ -33,9 +33,9 @@
 
 #define SETTINGS_PATH "/mnt/UDISK/dap_settings.cfg"
 #define PORT 8888
-#define DAC_RATE 48000
+#define DAC_RATE 192000
 #define DAC_CHANNELS 2
-#define BUFFER_FRAMES 1024
+#define BUFFER_FRAMES 4096
 #define FIFO_MAX_FRAMES 20480
 
 typedef enum {
@@ -538,12 +538,12 @@ void *audio_playback_thread(void *arg) {
     config.channels = DAC_CHANNELS;
     config.rate = DAC_RATE;
     config.period_size = BUFFER_FRAMES;
-    config.period_count = 4;
-    config.format = PCM_FORMAT_S16_LE;
+    config.period_count = 8;
+    config.format = PCM_FORMAT_S32_LE;
 
     struct pcm *pcm = pcm_open(0, 0, PCM_OUT, &config);
     if (!pcm || !pcm_is_ready(pcm)) {
-        printf("[DAP] Failed to open PCM DAC card 0 device 0: %s\n", pcm ? pcm_get_error(pcm) : "null");
+        printf("[DAP] Failed to open PCM DAC 32-bit/192kHz: %s\n", pcm ? pcm_get_error(pcm) : "null");
         if (pcm) pcm_close(pcm);
         pcm = NULL;
     }
@@ -551,7 +551,7 @@ void *audio_playback_thread(void *arg) {
     static int16_t fifo_buf[FIFO_MAX_FRAMES * DAC_CHANNELS];
     static int32_t s32_temp[FIFO_MAX_FRAMES * DAC_CHANNELS];
     static int16_t mono_temp[FIFO_MAX_FRAMES];
-    static int16_t dac_buffer[BUFFER_FRAMES * DAC_CHANNELS];
+    static int32_t dac_buffer[BUFFER_FRAMES * DAC_CHANNELS];
     Equalizer7 eq;
     QualityAnalyzer qa;
     LufsMeter lm;
@@ -724,7 +724,7 @@ void *audio_playback_thread(void *arg) {
             }
             if (do_seek) ctx.seek_requested = 0;
             if (ctx.eq_dirty) {
-                eq_configure(&eq, srate, g_settings.eq_profiles[g_settings.active_eq_profile],
+                eq_configure(&eq, DAC_RATE, g_settings.eq_profiles[g_settings.active_eq_profile],
                              g_tracks[playing_idx].eq_custom, g_tracks[playing_idx].eq_bands);
                 ctx.eq_dirty = 0;
             }
@@ -987,6 +987,7 @@ void *audio_playback_thread(void *arg) {
             float lufs_gain = (lufs_on && tr_lufs_ok) ? lufs_compute_linear_gain(tr_lufs, tr_peak) : 1.0f;
             float spd_gain = (speed < 1.0) ? (float)(speed * speed) : ((speed > 1.05) ? 0.85f : 1.0f);
             float vol_factor = ((float)vol / 100.0f) * spd_gain * fade_gain * lufs_gain;
+            const float s16_to_s32 = 65536.0f;
             for (int j = 0; j < BUFFER_FRAMES; j++) {
                 int idx0 = (int)frac_pos;
                 int idx1 = idx0 + 1;
@@ -1007,8 +1008,8 @@ void *audio_playback_thread(void *arg) {
                 r *= vol_factor;
                 if (l > 32767.0f) l = 32767.0f; else if (l < -32768.0f) l = -32768.0f;
                 if (r > 32767.0f) r = 32767.0f; else if (r < -32768.0f) r = -32768.0f;
-                dac_buffer[j * DAC_CHANNELS + 0] = (int16_t)l;
-                dac_buffer[j * DAC_CHANNELS + 1] = (int16_t)r;
+                dac_buffer[j * DAC_CHANNELS + 0] = (int32_t)(l * s16_to_s32);
+                dac_buffer[j * DAC_CHANNELS + 1] = (int32_t)(r * s16_to_s32);
 
                 frac_pos += effective_ratio;
             }
